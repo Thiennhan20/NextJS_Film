@@ -54,6 +54,24 @@ export function isSafariOrAppleMobile(nav: NavigatorLike | undefined): boolean {
 }
 
 /**
+ * Returns whether playback should prefer Apple's native HLS engine (`<video src>`)
+ * instead of `hls.js` `ManagedMediaSource` (iOS 17.1+ Safari), which avoids MSE buffering
+ * pauses and enables native AVPlayer TextTrack fullscreen for HTTP(S) HLS streams.
+ */
+export function shouldPreferNativeHls(options: {
+  navigator?: NavigatorLike;
+  canPlayAppleHls?: string;
+  playbackSrc?: string;
+  cleanHlsInBrowser?: boolean;
+}): boolean {
+  const { navigator, canPlayAppleHls, playbackSrc = '', cleanHlsInBrowser = false } = options;
+  if (!isAppleTouchDevice(navigator)) return false;
+  if (!canPlayAppleHls) return false;
+  if (cleanHlsInBrowser || /^blob:/i.test(playbackSrc.trim())) return false;
+  return true;
+}
+
+/**
  * Returns the currently active fullscreen DOM element across standard and prefixed APIs.
  */
 export function getNativeFullscreenElement(doc: FullscreenDocumentLike | undefined): Element | null {

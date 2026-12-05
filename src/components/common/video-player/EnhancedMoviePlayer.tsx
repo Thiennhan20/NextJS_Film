@@ -14,6 +14,7 @@ import {
   isSafariOrAppleMobile,
   isVideoElementNativeFullscreen,
   requestContainerFullscreenWithFallback,
+  shouldPreferNativeHls,
   syncManagedNativeTextTrack,
   type ManagedTextTrackLike,
   type WebKitVideoLike,
@@ -903,6 +904,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
     const resumeTimeoutRef = useRef<NodeJS.Timeout | null>(null);
     const resumeSkipTimerRef = useRef<NodeJS.Timeout | null>(null);
     const resumeCheckIntervalRef = useRef<NodeJS.Timeout | null>(null);
+    const lastResumeTargetRef = useRef<number>(0);
     const hasCheckedResumeRef = useRef(false);
     const [isAndroid, setIsAndroid] = useState(false);
     const [isPiPActive, setIsPiPActive] = useState(false);
@@ -1350,8 +1352,14 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       const loadPlaybackSource = (playbackSrc: string) => {
         if (cancelled) return;
         const isProxiedPlayback = /\/hls-proxy\b/i.test(playbackSrc);
+        const preferNativeHls = shouldPreferNativeHls({
+          navigator: typeof navigator !== 'undefined' ? navigator : undefined,
+          canPlayAppleHls: video.canPlayType("application/vnd.apple.mpegurl"),
+          playbackSrc,
+          cleanHlsInBrowser,
+        });
 
-        if (Hls.isSupported()) {
+        if (!preferNativeHls && Hls.isSupported()) {
           const hasExtSubs = hasExternalSubtitlesRef.current;
           const targetLang = origLangRef.current;
           hls = new Hls({
@@ -1827,6 +1835,9 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       const onLoadedMetadata = () => {
         const dur = video.duration || 0;
         setDuration(dur);
+        if (hasExternalSubtitlesRef.current) {
+          applyExternalSubtitleModesRef.current?.();
+        }
       };
       const onTimeUpdate = () => {
         if (userSeekingRef.current) return;
@@ -2134,6 +2145,11 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
           return;
         }
 
+        if (!forceShowing && video.readyState < 1) {
+          // Defer attaching TextTrack cues until media metadata is ready so initial HLS load stays unobstructed on iOS.
+          return;
+        }
+
         if (typeof VTTCue === 'undefined' || typeof video.addTextTrack !== 'function') {
           return;
         }
@@ -2249,10 +2265,14 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       let finished = false;
       let hasProgressedPastSeek = false;
       let seekApplied = false;
-      let target = resumePopup.savedTime;
+      let target = resumePopup.savedTime || lastResumeTargetRef.current;
+      if (target > 0) {
+        lastResumeTargetRef.current = target;
+      }
       let playRetryTimer: NodeJS.Timeout | null = null;
       let lastObservedTime = -1;
       let stagnantRetries = 0;
+      let nudgeAttempts = 0;
       let lastNudgedTarget: number | null = null;
       let timeAtResumeStart = 0;
       let hlsReloadAttempts = 0;
@@ -2280,6 +2300,12 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
             return;
           }
 
+          if (video.seeking) {
+            // Do not abort downloads or re-seek while the browser is actively completing an existing seek.
+            retryPlayAfterSeek();
+            return;
+          }
+
           if (Math.abs(rawTime - lastObservedTime) < 0.05) {
             stagnantRetries += 1;
           } else {
@@ -2290,11 +2316,11 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
           const loadPosition = rawTime > 0 ? rawTime : target;
           const now = Date.now();
           const hasSeekDrift = Math.abs(rawTime - target) > 5;
-          const canReloadHls = stagnantRetries >= 2 &&
+          const canReloadHls = Boolean(hlsRef.current) &&
             video.readyState >= 1 &&
-            (hasSeekDrift || hlsRef.current?.loadLevel === -1) &&
+            (hasSeekDrift || stagnantRetries >= 5) &&
             hlsReloadAttempts < RESUME_HLS_RELOAD_MAX_ATTEMPTS &&
-            now - lastHlsReloadAt >= RESUME_HLS_RELOAD_INTERVAL_MS;
+            now - lastHlsReloadAt >= Math.max(RESUME_HLS_RELOAD_INTERVAL_MS, 4000);
 
           if (canReloadHls) {
             hlsReloadAttempts += 1;
@@ -2302,7 +2328,9 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
             startHlsLoadAt(loadPosition);
           }
 
-          if (stagnantRetries >= 2 && video.readyState >= 1) {
+          if (stagnantRetries >= 5 && nudgeAttempts < 2 && video.readyState >= 2) {
+            nudgeAttempts += 1;
+            stagnantRetries = 0;
             const nudgedTarget = Math.min(
               Math.max(loadPosition + 0.05, target),
               (Number.isFinite(video.duration) && video.duration > 1) ? video.duration - 0.5 : loadPosition + 0.05
@@ -2392,7 +2420,10 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         if (resumeCheckIntervalRef.current) { clearInterval(resumeCheckIntervalRef.current); resumeCheckIntervalRef.current = null; }
 
         const dur = video.duration;
-        target = resumePopup.savedTime;
+        target = resumePopup.savedTime || lastResumeTargetRef.current;
+        if (target > 0) {
+          lastResumeTargetRef.current = target;
+        }
         if (dur && isFinite(dur) && dur > 0) {
           if (audio === 'bilingual' && savedDuration && savedWatchUrl &&
               !arePlaybackUrlsEqual(savedWatchUrl, watchUrl) &&
@@ -3370,7 +3401,20 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
                     e.stopPropagation();
                     setResumeStuckNotice(false);
                     const video = getVideo(ref, innerRef);
-                    if (video) video.play().catch(() => {});
+                    if (!video) return;
+                    const targetPos = Math.max(video.currentTime || 0, lastResumeTargetRef.current || 0);
+                    const activeHls = hlsRef.current as (Hls & { resumeBuffering?: () => void }) | null;
+                    if (activeHls) {
+                      activeHls.resumeBuffering?.();
+                      startHlsLoadAt(targetPos);
+                    } else if (video.readyState === 0) {
+                      video.load();
+                    }
+                    if (targetPos > 0 && Math.abs((video.currentTime || 0) - targetPos) > 2) {
+                      pendingSeekRef.current = targetPos;
+                      video.currentTime = targetPos;
+                    }
+                    video.play().catch(() => {});
                   }}
                   className="flex-1 px-3 py-1.5 sm:px-4 sm:py-2.5 rounded-lg bg-yellow-500 hover:bg-yellow-400 text-black font-bold text-xs sm:text-sm whitespace-nowrap transition-all duration-200 shadow-md hover:shadow-yellow-500/20 active:scale-[0.97]"
                 >

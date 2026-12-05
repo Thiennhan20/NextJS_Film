@@ -8,6 +8,7 @@ import {
   isAppleTouchDevice,
   isSafariOrAppleMobile,
   requestContainerFullscreenWithFallback,
+  shouldPreferNativeHls,
 } from '../src/components/common/video-player/fullscreenUtils.ts';
 
 test('isAppleTouchDevice and isSafariOrAppleMobile detect iPhone, iPadOS desktop mode, and Safari', () => {
@@ -181,4 +182,55 @@ test('enterNativeVideoFullscreen uses webkitEnterFullscreen then webkitSetPresen
   );
   assert.equal(presentationMode, 'fullscreen');
   assert.equal(enterNativeVideoFullscreen(null), false);
+});
+
+test('shouldPreferNativeHls enables native HLS on iOS HTTP(S) streams while keeping hls.js for blobs and non-iOS', () => {
+  const iphoneNav = {
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1',
+  };
+  const ipadDesktopNav = {
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+    platform: 'MacIntel',
+    maxTouchPoints: 5,
+  };
+  const desktopChromeNav = {
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0.0.0 Safari/537.36',
+  };
+
+  assert.equal(
+    shouldPreferNativeHls({
+      navigator: iphoneNav,
+      canPlayAppleHls: 'maybe',
+      playbackSrc: 'https://server.example.com/api/bilingual/hls-proxy?url=test.m3u8',
+      cleanHlsInBrowser: false,
+    }),
+    true
+  );
+  assert.equal(
+    shouldPreferNativeHls({
+      navigator: ipadDesktopNav,
+      canPlayAppleHls: 'probably',
+      playbackSrc: 'https://server.example.com/stream.m3u8',
+      cleanHlsInBrowser: false,
+    }),
+    true
+  );
+  assert.equal(
+    shouldPreferNativeHls({
+      navigator: iphoneNav,
+      canPlayAppleHls: 'maybe',
+      playbackSrc: 'blob:https://entn.win/123',
+      cleanHlsInBrowser: true,
+    }),
+    false
+  );
+  assert.equal(
+    shouldPreferNativeHls({
+      navigator: desktopChromeNav,
+      canPlayAppleHls: '',
+      playbackSrc: 'https://server.example.com/stream.m3u8',
+      cleanHlsInBrowser: false,
+    }),
+    false
+  );
 });
