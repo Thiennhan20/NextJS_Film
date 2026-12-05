@@ -975,3 +975,37 @@ select {
   transform: translateY(-1px);
 }
 
+/* CSS Pseudo-Fullscreen fallback (keeps DOM overlays visible on iOS Safari) */
+.player-pseudo-fullscreen {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100vh !important;
+  height: 100dvh !important;
+  z-index: 9999 !important;
+  border-radius: 0 !important;
+  touch-action: manipulation;
+  overscroll-behavior: contain;
+}
+
+html[data-player-pseudo-fullscreen="true"],
+html[data-player-pseudo-fullscreen="true"] body {
+  overflow: hidden !important;
+  overscroll-behavior: none !important;
+  background-color: #000000 !important;
+}
+
+html[data-player-pseudo-fullscreen="true"] [data-pseudo-fs-hide="true"] {
+  display: none !important;
+}
+
+html[data-player-pseudo-fullscreen="true"] .watch-player-main,
+html[data-player-pseudo-fullscreen="true"] .watch-player-wrapper {
+  overflow: visible !important;
+  border-radius: 0 !important;
+}
+
+html[data-player-pseudo-fullscreen="true"] .watch-player-stack {
+  z-index: auto !important;
+}
+

@@ -256,6 +256,7 @@ export default function Navigation() {
       {/* Mobile Backdrop Overlay when menu isOpen is true */}
       {isOpen && (
         <div 
+          data-pseudo-fs-hide="true"
           className="fixed inset-0 z-40 bg-black/60 backdrop-blur-xs min-[700px]:hidden cursor-pointer"
           onClick={() => {
             setIsOpen(false);
@@ -268,6 +269,7 @@ export default function Navigation() {
       {/* Header */}
       <nav
         ref={navRef}
+        data-pseudo-fs-hide="true"
         className={`fixed top-0 left-0 right-0 z-50 transition-all duration-300 border-b h-14 sm:h-16 ${
           isScrolled 
             ? 'bg-black/80 backdrop-blur-xl border-white/15 shadow-2xl shadow-black/90 ring-1 ring-white/10' 

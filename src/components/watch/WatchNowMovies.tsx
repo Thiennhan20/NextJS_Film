@@ -775,7 +775,7 @@ export default function WatchNowMovies({ movie }: WatchNowMoviesProps) {
             </div>
           </div>
 
-          <div ref={playerWrapperRef} className="relative w-full rounded-2xl overflow-hidden bg-black/50 aspect-video shadow-2xl border border-white/10">
+          <div ref={playerWrapperRef} className="watch-player-wrapper relative w-full rounded-2xl overflow-hidden bg-black/50 aspect-video shadow-2xl border border-white/10">
             {isBilingualMode && (
               <BilingualWatchPlayer
                 key={progressKey}

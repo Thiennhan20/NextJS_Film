@@ -767,23 +767,23 @@ export default function WatchNowTVShows({
 
 
   const nextEpisodeOverlay = showNextEpisodePopup && hasNextEpisode ? (
-    <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/80 backdrop-blur-sm">
+    <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/80 backdrop-blur-sm p-2 sm:p-4">
       <motion.div
         initial={{ opacity: 0, scale: 0.9 }}
         animate={{ opacity: 1, scale: 1 }}
-        className="bg-gray-900/95 border border-gray-600 rounded-2xl px-6 py-5 sm:px-8 sm:py-6 flex flex-col items-center gap-4 shadow-2xl max-w-sm mx-4"
+        className="bg-gray-900/95 border border-gray-600 rounded-xl sm:rounded-2xl px-4 py-2.5 sm:px-8 sm:py-6 flex flex-col items-center gap-1.5 sm:gap-4 shadow-2xl max-w-full sm:max-w-sm max-h-full overflow-y-auto"
       >
-        <SkipForward className="w-8 h-8 text-emerald-400" />
-        <h3 className="text-white text-base sm:text-lg font-bold text-center">
+        <SkipForward className="w-5 h-5 sm:w-8 sm:h-8 text-emerald-400 shrink-0" />
+        <h3 className="text-white text-xs sm:text-lg font-bold text-center leading-tight">
           {t('nextEpisode')}: {selectedEpisode + 1}
         </h3>
 
         {autoNextEnabled ? (
           <>
-            <p className="text-gray-300 text-sm text-center">
+            <p className="text-gray-300 text-[11px] sm:text-sm text-center">
               {t('playingNextIn')}
             </p>
-            <div className="relative w-16 h-16 flex items-center justify-center">
+            <div className="relative w-10 h-10 sm:w-16 sm:h-16 flex items-center justify-center shrink-0">
               <svg className="absolute inset-0 w-full h-full -rotate-90" viewBox="0 0 64 64">
                 <circle cx="32" cy="32" r="28" fill="none" stroke="rgba(255,255,255,0.1)" strokeWidth="4" />
                 <circle
@@ -800,35 +800,35 @@ export default function WatchNowTVShows({
                   </linearGradient>
                 </defs>
               </svg>
-              <span className="text-2xl font-bold text-white">{nextEpisodeCountdown}</span>
+              <span className="text-base sm:text-2xl font-bold text-white">{nextEpisodeCountdown}</span>
             </div>
-            <div className="flex gap-3">
+            <div className="flex flex-wrap justify-center gap-2 sm:gap-3">
               <button
                 onClick={goToNextEpisode}
-                className="px-5 py-2.5 rounded-lg bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-white font-semibold text-sm transition-all shadow-lg hover:shadow-emerald-500/30"
+                className="px-3 py-1.5 sm:px-5 sm:py-2.5 rounded-lg bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-white font-semibold text-xs sm:text-sm whitespace-nowrap transition-all shadow-lg hover:shadow-emerald-500/30"
               >
                 {t('playNow')}
               </button>
               <button
                 onClick={handleDismissPopup}
-                className="px-5 py-2.5 rounded-lg bg-gray-700 hover:bg-gray-600 text-white font-semibold text-sm transition-colors"
+                className="px-3 py-1.5 sm:px-5 sm:py-2.5 rounded-lg bg-gray-700 hover:bg-gray-600 text-white font-semibold text-xs sm:text-sm whitespace-nowrap transition-colors"
               >
                 {t('cancel')}
               </button>
             </div>
           </>
         ) : (
-          <div className="flex gap-3">
+          <div className="flex flex-wrap justify-center gap-2 sm:gap-3">
             <button
               onClick={goToNextEpisode}
-              className="px-5 py-2.5 rounded-lg bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-white font-semibold text-sm transition-all shadow-lg hover:shadow-emerald-500/30 flex items-center gap-2"
+              className="px-3 py-1.5 sm:px-5 sm:py-2.5 rounded-lg bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-white font-semibold text-xs sm:text-sm whitespace-nowrap transition-all shadow-lg hover:shadow-emerald-500/30 flex items-center gap-1.5 sm:gap-2"
             >
-              <SkipForward className="w-4 h-4" />
+              <SkipForward className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
               {t('nextEpisode')}
             </button>
             <button
               onClick={handleDismissPopup}
-              className="px-5 py-2.5 rounded-lg bg-gray-700 hover:bg-gray-600 text-white font-semibold text-sm transition-colors"
+              className="px-3 py-1.5 sm:px-5 sm:py-2.5 rounded-lg bg-gray-700 hover:bg-gray-600 text-white font-semibold text-xs sm:text-sm whitespace-nowrap transition-colors"
             >
               {t('dismiss')}
             </button>
@@ -1027,7 +1027,7 @@ export default function WatchNowTVShows({
         </div>
       )}
 
-      <div ref={tvPlayerWrapperRef} className="relative w-full rounded-lg bg-black/50 aspect-video">
+      <div ref={tvPlayerWrapperRef} className="watch-player-wrapper relative w-full rounded-lg bg-black/50 aspect-video">
         {selectedEpisode === 0 ? (
           <div className="flex items-center justify-center h-full text-white">
             <div className="flex flex-col items-center gap-4">

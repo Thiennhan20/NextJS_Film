@@ -1,10 +1,52 @@
+import { execSync } from 'child_process';
 import type { NextConfig } from "next";
 import createNextIntlPlugin from 'next-intl/plugin';
 import path from 'path';
 
 const withNextIntl = createNextIntlPlugin();
 
+function readGitMetadata(command: string): string {
+  try {
+    return execSync(command, {
+      cwd: __dirname,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    })
+      .toString()
+      .trim();
+  } catch {
+    return '';
+  }
+}
+
+const resolvedCommitSha =
+  process.env.VERCEL_GIT_COMMIT_SHA ||
+  process.env.NEXT_PUBLIC_VERCEL_GIT_COMMIT_SHA ||
+  process.env.NEXT_PUBLIC_APP_VERSION_HASH ||
+  readGitMetadata('git rev-parse HEAD') ||
+  'dev';
+
+const resolvedCommitMessage =
+  process.env.VERCEL_GIT_COMMIT_MESSAGE ||
+  process.env.APP_VERSION_MESSAGE ||
+  readGitMetadata('git log -1 --pretty=%s') ||
+  '';
+
+const resolvedCommitDate =
+  process.env.VERCEL_DEPLOYMENT_CREATED_AT ||
+  process.env.VERCEL_GIT_COMMIT_DATE ||
+  process.env.BUILD_TIME ||
+  process.env.APP_VERSION_UPDATED_AT ||
+  readGitMetadata('git log -1 --pretty=%cI') ||
+  new Date().toISOString();
+
 const nextConfig: NextConfig = {
+  env: {
+    NEXT_PUBLIC_APP_VERSION_HASH: resolvedCommitSha,
+    APP_VERSION_HASH: resolvedCommitSha,
+    APP_VERSION_MESSAGE: resolvedCommitMessage,
+    APP_VERSION_UPDATED_AT: resolvedCommitDate,
+  },
   outputFileTracingRoot: path.join(__dirname),
   images: {
     // Disable Next.js Image Optimization to avoid Vercel image transformation usage

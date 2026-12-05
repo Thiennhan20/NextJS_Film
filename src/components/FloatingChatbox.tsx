@@ -464,6 +464,7 @@ const FloatingScrollTopButton = memo(function FloatingScrollTopButton({ hidden }
             if (isDraggingRef.current) return
             window.scrollTo({ top: 0, behavior: 'smooth' })
           }}
+          data-pseudo-fs-hide="true"
           className="fixed top-0 left-0 z-[1001] cursor-grab active:cursor-grabbing select-none touch-none will-change-transform flex items-center justify-center rounded-full shadow-lg hover:shadow-xl transition-shadow duration-200 border-0 outline-none"
           aria-label="Lên đầu trang"
         >
@@ -508,6 +509,7 @@ const FloatingChatButton = memo(function FloatingChatButton({
             if (isDraggingRef.current) return
             onOpen()
           }}
+          data-pseudo-fs-hide="true"
           className="fixed top-0 left-0 z-[1000] bg-gradient-to-r from-red-600 via-rose-600 to-red-500 text-white p-4 rounded-full shadow-[0_4px_25px_rgba(225,29,72,0.4)] hover:shadow-[0_6px_30px_rgba(225,29,72,0.55)] transition-shadow duration-200 cursor-grab active:cursor-grabbing select-none touch-none will-change-transform border border-red-400/20"
           aria-label={ariaLabel}
         >

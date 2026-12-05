@@ -3,8 +3,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, forwardRef, type Dispatch, type SetStateAction } from "react";
 import { useRouter } from 'next/navigation';
 import Hls, { Level } from "hls.js";
-import { PlayIcon, PauseIcon, ArrowsPointingOutIcon } from "@heroicons/react/24/solid";
+import { PlayIcon, PauseIcon, ArrowsPointingOutIcon, ArrowsPointingInIcon } from "@heroicons/react/24/solid";
 import PlayerSettings from "./PlayerSettings";
+import {
+  enterNativeVideoFullscreen,
+  exitNativeFullscreen,
+  getNativeFullscreenElement,
+  isAnyNativeFullscreen,
+  isSafariOrAppleMobile,
+  requestContainerFullscreenWithFallback,
+  type WebKitVideoLike,
+} from "./fullscreenUtils";
 import api from '@/lib/axios';
 import { createClientCleanPlaylistUrl } from '@/lib/hlsProxy';
 import { useRecentlyWatchedStore } from '@/store/useRecentlyWatchedStore';
@@ -853,7 +862,11 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
     const forcedQualityLevel = useRef<number | null>(null);
     const qualityRecoveryTimer = useRef<NodeJS.Timeout | null>(null);
     const [showControls, setShowControls] = useState(true);
-    const [isFullscreen, setIsFullscreen] = useState(false);
+    const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
+    const [isPseudoFullscreen, setIsPseudoFullscreen] = useState(false);
+    const isFullscreen = isNativeFullscreen || isPseudoFullscreen;
+    const preferPseudoFullscreen = Boolean(subtitleOverlay || disableNativeSubtitles);
+    const pseudoFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const [volume, setVolume] = useState(1);
     const [isMuted, setIsMuted] = useState(false);
     const [showVolume, setShowVolume] = useState(false);
@@ -1137,12 +1150,18 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
 
     // ─── Fullscreen listeners ───────────────────────────────
     useEffect(() => {
+      const video = getVideo(ref, innerRef);
       const handleFullscreenChange = () => {
-        const fs = !!(document.fullscreenElement ||
-          (document as Document & { webkitFullscreenElement?: Element }).webkitFullscreenElement ||
-          (document as Document & { mozFullScreenElement?: Element }).mozFullScreenElement ||
-          (document as Document & { msFullscreenElement?: Element }).msFullscreenElement);
-        setIsFullscreen(fs);
+        const currentVideo = (getVideo(ref, innerRef) || video) as WebKitVideoLike | null;
+        const fs = isAnyNativeFullscreen(document, currentVideo);
+        if (fs) {
+          if (pseudoFallbackTimerRef.current) {
+            clearTimeout(pseudoFallbackTimerRef.current);
+            pseudoFallbackTimerRef.current = null;
+          }
+          setIsPseudoFullscreen(false);
+        }
+        setIsNativeFullscreen(fs);
       };
       document.addEventListener('fullscreenchange', handleFullscreenChange);
       document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
@@ -1150,6 +1169,10 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       document.addEventListener('MSFullscreenChange', handleFullscreenChange);
       document.addEventListener('webkitbeginfullscreen', handleFullscreenChange);
       document.addEventListener('webkitendfullscreen', handleFullscreenChange);
+      if (video) {
+        video.addEventListener('webkitbeginfullscreen', handleFullscreenChange);
+        video.addEventListener('webkitendfullscreen', handleFullscreenChange);
+      }
       return () => {
         document.removeEventListener('fullscreenchange', handleFullscreenChange);
         document.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
@@ -1157,6 +1180,32 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         document.removeEventListener('MSFullscreenChange', handleFullscreenChange);
         document.removeEventListener('webkitbeginfullscreen', handleFullscreenChange);
         document.removeEventListener('webkitendfullscreen', handleFullscreenChange);
+        if (video) {
+          video.removeEventListener('webkitbeginfullscreen', handleFullscreenChange);
+          video.removeEventListener('webkitendfullscreen', handleFullscreenChange);
+        }
+      };
+    }, [ref]);
+
+    // Sync document root flag for CSS pseudo-fullscreen (hides outer chrome & locks scroll)
+    useEffect(() => {
+      if (typeof document === 'undefined') return;
+      const root = document.documentElement;
+      if (isPseudoFullscreen) {
+        root.setAttribute('data-player-pseudo-fullscreen', 'true');
+        return () => {
+          root.removeAttribute('data-player-pseudo-fullscreen');
+        };
+      }
+      root.removeAttribute('data-player-pseudo-fullscreen');
+    }, [isPseudoFullscreen]);
+
+    useEffect(() => {
+      return () => {
+        if (pseudoFallbackTimerRef.current) {
+          clearTimeout(pseudoFallbackTimerRef.current);
+          pseudoFallbackTimerRef.current = null;
+        }
       };
     }, []);
 
@@ -1165,8 +1214,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       const video = getVideo(ref, innerRef);
       if (!video) return;
 
-      const isSafari = /^((?!chrome|android).)*safari/i.test(navigator.userAgent) ||
-        /iPad|iPhone|iPod/.test(navigator.userAgent);
+      const isSafari = isSafariOrAppleMobile(navigator);
 
       video.setAttribute('webkit-playsinline', 'true');
       video.setAttribute('playsinline', 'true');
@@ -1931,6 +1979,14 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       const onWebKitPresentationMode = () => {
         const mode = (video as unknown as { webkitPresentationMode?: string }).webkitPresentationMode;
         setIsPiPActive(mode === "picture-in-picture");
+        if (mode === "picture-in-picture") {
+          setIsPseudoFullscreen(false);
+        } else if (mode === "fullscreen") {
+          setIsPseudoFullscreen(false);
+          setIsNativeFullscreen(true);
+        } else if (mode === "inline") {
+          setIsNativeFullscreen(Boolean(getNativeFullscreenElement(document)));
+        }
       };
 
       const hasStandardPiP = typeof document !== 'undefined' && 'pictureInPictureEnabled' in document && Boolean(document.pictureInPictureEnabled);
@@ -2719,31 +2775,45 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       const container = fullscreenTarget?.current || innerContainerRef.current;
       if (!container) return;
 
-      const isFs = !!(document.fullscreenElement ||
-        (document as Document & { webkitFullscreenElement?: Element }).webkitFullscreenElement ||
-        (document as Document & { mozFullScreenElement?: Element }).mozFullScreenElement ||
-        (document as Document & { msFullscreenElement?: Element }).msFullscreenElement);
-
-      if (isFs) {
-        if (document.exitFullscreen) document.exitFullscreen();
-        else if ((document as Document & { webkitExitFullscreen?: () => void }).webkitExitFullscreen) (document as Document & { webkitExitFullscreen?: () => void }).webkitExitFullscreen?.();
-        else if ((document as Document & { mozCancelFullScreen?: () => void }).mozCancelFullScreen) (document as Document & { mozCancelFullScreen?: () => void }).mozCancelFullScreen?.();
-        else if ((document as Document & { msExitFullscreen?: () => void }).msExitFullscreen) (document as Document & { msExitFullscreen?: () => void }).msExitFullscreen?.();
-      } else {
-        const el = container as HTMLElement & { webkitRequestFullscreen?: () => void; mozRequestFullScreen?: () => void; msRequestFullscreen?: () => void; };
-        if (el.requestFullscreen) el.requestFullscreen();
-        else if (el.webkitRequestFullscreen) el.webkitRequestFullscreen();
-        else if (el.mozRequestFullScreen) el.mozRequestFullScreen();
-        else if (el.msRequestFullscreen) el.msRequestFullscreen();
-        else {
-          // Safari fallback
-          const video = getVideo(ref, innerRef);
-          const ve = video as (HTMLVideoElement & { webkitEnterFullscreen?: () => void; webkitSetPresentationMode?: (mode: string) => void; }) | null;
-          if (ve?.webkitEnterFullscreen) ve.webkitEnterFullscreen();
-          else if (ve?.webkitSetPresentationMode) ve.webkitSetPresentationMode('fullscreen');
-        }
+      if (pseudoFallbackTimerRef.current) {
+        clearTimeout(pseudoFallbackTimerRef.current);
+        pseudoFallbackTimerRef.current = null;
       }
-    }, [ref, fullscreenTarget]);
+
+      const video = getVideo(ref, innerRef) as WebKitVideoLike | null;
+
+      if (isPseudoFullscreen) {
+        setIsPseudoFullscreen(false);
+        return;
+      }
+
+      if (exitNativeFullscreen(document, video)) {
+        return;
+      }
+
+      const activateFallback = () => {
+        if (pseudoFallbackTimerRef.current) {
+          clearTimeout(pseudoFallbackTimerRef.current);
+          pseudoFallbackTimerRef.current = null;
+        }
+        if (preferPseudoFullscreen) {
+          setIsPseudoFullscreen(true);
+        } else {
+          enterNativeVideoFullscreen(video);
+        }
+      };
+
+      const attempt = requestContainerFullscreenWithFallback(container, document, activateFallback);
+      if (attempt === 'sync') {
+        // Legacy Safari may expose webkitRequestFullscreen without returning a Promise and silently ignore it.
+        pseudoFallbackTimerRef.current = setTimeout(() => {
+          pseudoFallbackTimerRef.current = null;
+          if (!isAnyNativeFullscreen(document, getVideo(ref, innerRef) as WebKitVideoLike | null)) {
+            activateFallback();
+          }
+        }, 200);
+      }
+    }, [ref, fullscreenTarget, isPseudoFullscreen, preferPseudoFullscreen]);
 
     const toggleMute = useCallback(() => {
       const v = getVideo(ref, innerRef);
@@ -2776,7 +2846,11 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         if (hasEndOverlay) {
           switch (e.key.toLowerCase()) {
             case "f": toggleFullscreen(); break;
-            case "escape": setShowSettings(false); break;
+            case "escape":
+              if (showSettings) setShowSettings(false);
+              else if (showSubMenu) setShowSubMenu(false);
+              else if (isPseudoFullscreen) setIsPseudoFullscreen(false);
+              break;
           }
           return;
         }
@@ -2790,12 +2864,16 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
             break;
           case "f": toggleFullscreen(); break;
           case "m": toggleMute(); break;
-          case "escape": setShowSettings(false); break;
+          case "escape":
+            if (showSettings) setShowSettings(false);
+            else if (showSubMenu) setShowSubMenu(false);
+            else if (isPseudoFullscreen) setIsPseudoFullscreen(false);
+            break;
         }
       };
       window.addEventListener("keydown", handler);
       return () => window.removeEventListener("keydown", handler);
-    }, [togglePlay, toggleFullscreen, toggleMute, ref, viewerMode, controlsReady, resumeSeekPending, duration, hasEndOverlay, showUpdatePopup, emitCurrentTime]);
+    }, [togglePlay, toggleFullscreen, toggleMute, ref, viewerMode, controlsReady, resumeSeekPending, duration, hasEndOverlay, showUpdatePopup, emitCurrentTime, isPseudoFullscreen, showSettings, showSubMenu]);
 
     const updateSeekPreview = useCallback((time: number, force = false) => {
       seekPositionRef.current = time;
@@ -2940,7 +3018,11 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
     return (
       <div
         ref={innerContainerRef}
-        className={`relative w-full h-full bg-black overflow-hidden select-none ${showControls ? 'cursor-default' : 'cursor-none'}`}
+        className={`${
+          isPseudoFullscreen
+            ? 'player-pseudo-fullscreen'
+            : 'relative w-full h-full'
+        } bg-black overflow-hidden select-none ${showControls ? 'cursor-default' : 'cursor-none'}`}
         style={PLAYER_ANTI_COPY_STYLE}
         onMouseDown={handlePointerDown}
         onMouseMove={handleUserInteraction}
@@ -2987,13 +3069,17 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
           <div
             className="pointer-events-none absolute inset-x-0 z-[8] flex justify-center px-4 sm:px-8"
             style={{
-              bottom: bilingualSubtitleSettings?.position === 'raised'
-                ? '6.75rem'
-                : bilingualSubtitleSettings?.position === 'top'
-                  ? undefined
-                  : '4.25rem',
+              bottom: bilingualSubtitleSettings?.position === 'top'
+                ? undefined
+                : isPseudoFullscreen
+                  ? `calc(${bilingualSubtitleSettings?.position === 'raised' ? '6.75rem' : '4.25rem'} + env(safe-area-inset-bottom, 0px))`
+                  : bilingualSubtitleSettings?.position === 'raised'
+                    ? '6.75rem'
+                    : '4.25rem',
               top: bilingualSubtitleSettings?.position === 'top'
-                ? '4.25rem'
+                ? isPseudoFullscreen
+                  ? 'calc(4.25rem + env(safe-area-inset-top, 0px))'
+                  : '4.25rem'
                 : undefined,
               left: 0,
               right: 0,
@@ -3113,18 +3199,18 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
 
         {/* Resume Popup */}
         {resumePopup.show && (
-          <div className="absolute inset-0 flex items-center justify-center z-20 bg-black/70">
-            <div className="bg-gray-900/95 border border-gray-700 rounded-2xl px-6 py-5 sm:px-8 sm:py-6 flex flex-col items-center gap-4 shadow-2xl max-w-sm mx-4 backdrop-blur-sm">
-              <h3 className="text-white text-base sm:text-lg font-bold tracking-wide">{t('notification')}</h3>
-              <p className="text-gray-300 text-sm sm:text-base text-center">
+          <div className="absolute inset-0 flex items-center justify-center z-20 bg-black/70 p-2 sm:p-4">
+            <div className="bg-gray-900/95 border border-gray-700 rounded-xl sm:rounded-2xl px-3.5 py-2.5 sm:px-8 sm:py-6 flex flex-col items-center gap-2 sm:gap-4 shadow-2xl max-w-full sm:max-w-sm max-h-full overflow-y-auto backdrop-blur-sm">
+              <h3 className="text-white text-xs sm:text-lg font-bold tracking-wide">{t('notification')}</h3>
+              <p className="text-gray-300 text-xs sm:text-base text-center leading-snug">
                 {t('stoppedAt')}{' '}
-                <span className="inline-block bg-gray-800 border border-gray-600 text-yellow-400 font-mono font-bold px-2.5 py-0.5 rounded text-sm sm:text-base">
+                <span className="inline-block bg-gray-800 border border-gray-600 text-yellow-400 font-mono font-bold px-2 py-0.5 sm:px-2.5 rounded text-xs sm:text-base">
                   {Math.floor(resumePopup.savedTime / 60)} {t('minutes')} {Math.floor(resumePopup.savedTime % 60)} {t('seconds')}
                 </span>
               </p>
-              <div className="flex gap-3 mt-1">
-                <button onClick={handleResumeContinue} className="px-5 py-2.5 rounded-lg bg-green-600 hover:bg-green-500 text-white font-semibold text-sm sm:text-base transition-colors shadow-lg hover:shadow-green-500/30">{t('resumeWatching')}</button>
-                <button onClick={handleResumeStartOver} className="px-5 py-2.5 rounded-lg bg-yellow-600 hover:bg-yellow-500 text-white font-semibold text-sm sm:text-base transition-colors shadow-lg hover:shadow-yellow-500/30">{t('watchFromBeginning')}</button>
+              <div className="flex flex-wrap items-center justify-center gap-2 sm:gap-3 mt-0.5 sm:mt-1">
+                <button onClick={handleResumeContinue} className="px-3 py-1.5 sm:px-5 sm:py-2.5 rounded-lg bg-green-600 hover:bg-green-500 text-white font-semibold text-xs sm:text-base whitespace-nowrap transition-colors shadow-lg hover:shadow-green-500/30">{t('resumeWatching')}</button>
+                <button onClick={handleResumeStartOver} className="px-3 py-1.5 sm:px-5 sm:py-2.5 rounded-lg bg-yellow-600 hover:bg-yellow-500 text-white font-semibold text-xs sm:text-base whitespace-nowrap transition-colors shadow-lg hover:shadow-yellow-500/30">{t('watchFromBeginning')}</button>
               </div>
             </div>
           </div>
@@ -3132,10 +3218,10 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
 
         {/* Resume Seek Loading */}
         {resumeSeekPending && (
-          <div className="absolute inset-0 flex items-center justify-center z-20 bg-black/70" data-no-toggle>
-            <div className="flex flex-col items-center gap-4">
+          <div className="absolute inset-0 flex items-center justify-center z-20 bg-black/70 p-2 sm:p-4" data-no-toggle>
+            <div className="flex flex-col items-center gap-2 sm:gap-4 max-h-full overflow-y-auto px-2 text-center">
               <svg
-                className="animate-spin h-12 w-12 sm:h-14 sm:w-14 text-white"
+                className="animate-spin h-8 w-8 sm:h-14 sm:w-14 text-white shrink-0"
                 viewBox="0 0 24 24"
                 fill="none"
                 style={{ willChange: 'transform', transform: 'translateZ(0)' }}
@@ -3143,11 +3229,11 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
                 <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" />
                 <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
               </svg>
-              <p className="text-sm text-gray-300">{t('loadingToLastWatched')}</p>
+              <p className="text-xs sm:text-sm text-gray-300">{t('loadingToLastWatched')}</p>
               {showResumeSkip && (
                 <button
                   onClick={(e) => { e.stopPropagation(); handleResumeSkip(); }}
-                  className="px-4 py-2 rounded-lg bg-yellow-600 hover:bg-yellow-500 text-white text-sm font-semibold transition-colors shadow-lg"
+                  className="px-3 py-1.5 sm:px-4 sm:py-2 rounded-lg bg-yellow-600 hover:bg-yellow-500 text-white text-xs sm:text-sm font-semibold whitespace-nowrap transition-colors shadow-lg"
                 >
                   {t('skipWatchFromBeginning')}
                 </button>
@@ -3158,8 +3244,8 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
 
         {/* Resume Stuck Notice — shown only when browser fails to load/resume after 25s */}
         {resumeStuckNotice && (
-          <div className="absolute inset-0 flex items-center justify-center z-20 bg-black/80 backdrop-blur-sm animate-fade-in" data-no-toggle>
-            <div className="relative bg-gray-900/95 border border-gray-700 rounded-2xl px-6 py-5 sm:px-8 sm:py-6 flex flex-col items-center gap-4 shadow-2xl max-w-sm mx-4 backdrop-blur-sm animate-scale-up">
+          <div className="absolute inset-0 flex items-center justify-center z-20 bg-black/80 backdrop-blur-sm animate-fade-in p-2 sm:p-4" data-no-toggle>
+            <div className="relative bg-gray-900/95 border border-gray-700 rounded-xl sm:rounded-2xl px-4 py-3 sm:px-8 sm:py-6 flex flex-col items-center gap-2 sm:gap-4 shadow-2xl max-w-full sm:max-w-sm max-h-full overflow-y-auto backdrop-blur-sm animate-scale-up">
               {/* Close button X */}
               <button
                 onClick={(e) => {
@@ -3168,24 +3254,24 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
                   const video = getVideo(ref, innerRef);
                   if (video) video.play().catch(() => {});
                 }}
-                className="absolute top-3 right-3 p-1 rounded-lg text-gray-400 hover:text-white hover:bg-white/10 transition-colors"
+                className="absolute top-2 right-2 sm:top-3 sm:right-3 p-1 rounded-lg text-gray-400 hover:text-white hover:bg-white/10 transition-colors"
                 aria-label={t('close')}
                 title={t('close')}
               >
-                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <svg className="w-4 h-4 sm:w-5 sm:h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
                 </svg>
               </button>
 
-              <svg className="w-10 h-10 sm:w-12 sm:h-12 text-yellow-400 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <svg className="w-7 h-7 sm:w-12 sm:h-12 text-yellow-400 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-2.5L13.732 4.5c-.77-.833-2.694-.833-3.464 0L3.34 16.5c-.77.833.192 2.5 1.732 2.5z" />
               </svg>
 
-              <p className="text-gray-200 text-sm sm:text-base text-center leading-relaxed font-medium">
+              <p className="text-gray-200 text-xs sm:text-base text-center leading-snug sm:leading-relaxed font-medium px-4 sm:px-0">
                 {t('resumeStuckMessage')}
               </p>
 
-              <div className="flex flex-row gap-2.5 w-full mt-1">
+              <div className="flex flex-row gap-2 sm:gap-2.5 w-full mt-0.5 sm:mt-1">
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
@@ -3193,13 +3279,13 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
                     const video = getVideo(ref, innerRef);
                     if (video) video.play().catch(() => {});
                   }}
-                  className="flex-1 px-4 py-2.5 rounded-lg bg-yellow-500 hover:bg-yellow-400 text-black font-bold text-xs sm:text-sm transition-all duration-200 shadow-md hover:shadow-yellow-500/20 active:scale-[0.97]"
+                  className="flex-1 px-3 py-1.5 sm:px-4 sm:py-2.5 rounded-lg bg-yellow-500 hover:bg-yellow-400 text-black font-bold text-xs sm:text-sm whitespace-nowrap transition-all duration-200 shadow-md hover:shadow-yellow-500/20 active:scale-[0.97]"
                 >
                   {t('tryAgain')}
                 </button>
                 <button
                   onClick={(e) => { e.stopPropagation(); setResumeStuckNotice(false); router.back(); }}
-                  className="flex-1 px-4 py-2.5 rounded-lg bg-white/10 hover:bg-white/20 text-white font-semibold text-xs sm:text-sm transition-all duration-200 active:scale-[0.97]"
+                  className="flex-1 px-3 py-1.5 sm:px-4 sm:py-2.5 rounded-lg bg-white/10 hover:bg-white/20 text-white font-semibold text-xs sm:text-sm whitespace-nowrap transition-all duration-200 active:scale-[0.97]"
                 >
                   {t('resumeStuckGoBack')}
                 </button>
@@ -3210,27 +3296,27 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
 
         {/* Update Source Glassmorphic Popup */}
         {showUpdatePopup && (
-          <div className="absolute inset-0 flex items-center justify-center z-30 bg-black/75 backdrop-blur-sm transition-all duration-300 animate-fade-in" data-no-toggle>
-            <div className="bg-gray-950/90 border border-white/10 rounded-xl px-4 py-4 sm:px-6 sm:py-5 flex flex-col items-center gap-3.5 shadow-2xl max-w-[280px] sm:max-w-sm mx-4 backdrop-blur-xl transition-all animate-scale-up">
-              <h3 className="text-white text-sm sm:text-base font-extrabold tracking-wide text-center flex items-center gap-1.5">
+          <div className="absolute inset-0 flex items-center justify-center z-30 bg-black/75 backdrop-blur-sm transition-all duration-300 animate-fade-in p-2 sm:p-4" data-no-toggle>
+            <div className="bg-gray-950/90 border border-white/10 rounded-xl px-3.5 py-2.5 sm:px-6 sm:py-5 flex flex-col items-center gap-2 sm:gap-3.5 shadow-2xl max-w-[290px] sm:max-w-sm max-h-full overflow-y-auto backdrop-blur-xl transition-all animate-scale-up">
+              <h3 className="text-white text-xs sm:text-base font-extrabold tracking-wide text-center flex items-center gap-1.5">
                 <svg className="w-4 h-4 sm:w-5 sm:h-5 text-blue-400 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
                 </svg>
                 {t('updatePlaybackSource')}
               </h3>
-              <p className="text-gray-300 text-[10px] sm:text-xs text-center leading-relaxed font-medium">
+              <p className="text-gray-300 text-[11px] sm:text-xs text-center leading-snug sm:leading-relaxed font-medium">
                 {t('updatePlaybackSourceDesc')}
               </p>
-              <div className="flex flex-row gap-2.5 w-full mt-1">
+              <div className="flex flex-row gap-2 sm:gap-2.5 w-full mt-0.5 sm:mt-1">
                 <button
                   onClick={handleConfirmUpdate}
-                  className="flex-1 px-3 py-2 rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-bold text-[10px] sm:text-xs transition-all duration-200 shadow-md hover:shadow-blue-500/20 active:scale-[0.97]"
+                  className="flex-1 px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-bold text-[11px] sm:text-xs whitespace-nowrap transition-all duration-200 shadow-md hover:shadow-blue-500/20 active:scale-[0.97]"
                 >
                   {t('updateNewSource')}
                 </button>
                 <button
                   onClick={handleCancelUpdate}
-                  className="flex-1 px-3 py-2 rounded-lg bg-white/5 hover:bg-white/10 text-white border border-white/10 font-semibold text-[10px] sm:text-xs transition-all duration-200 active:scale-[0.97]"
+                  className="flex-1 px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-lg bg-white/5 hover:bg-white/10 text-white border border-white/10 font-semibold text-[11px] sm:text-xs whitespace-nowrap transition-all duration-200 active:scale-[0.97]"
                 >
                   {t('continueOldSource')}
                 </button>
@@ -3339,7 +3425,19 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         </div>
 
         {/* Controls bar */}
-        <div data-controls-bar className={`absolute inset-x-0 bottom-0 z-10 p-2 sm:p-3 flex flex-col gap-1.5 sm:gap-2 transition-all duration-500 ease-in-out transform ${!controlsReady || hasEndOverlay ? 'translate-y-full opacity-0 pointer-events-none' : showControls ? 'translate-y-0 opacity-100' : 'translate-y-full opacity-0'}`}>
+        <div
+          data-controls-bar
+          className={`absolute inset-x-0 bottom-0 z-10 p-2 sm:p-3 flex flex-col gap-1.5 sm:gap-2 transition-all duration-500 ease-in-out transform ${!controlsReady || hasEndOverlay ? 'translate-y-full opacity-0 pointer-events-none' : showControls ? 'translate-y-0 opacity-100' : 'translate-y-full opacity-0'}`}
+          style={
+            isPseudoFullscreen
+              ? {
+                  paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom, 0px))',
+                  paddingLeft: 'max(0.75rem, env(safe-area-inset-left, 0px))',
+                  paddingRight: 'max(0.75rem, env(safe-area-inset-right, 0px))',
+                }
+              : undefined
+          }
+        >
           {/* Progress bar */}
           <PlayerProgressBar
             subscribeTime={subscribeCurrentTime}
@@ -3483,8 +3581,21 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
               )}
 
               {/* Fullscreen */}
-              <button onClick={toggleFullscreen} className="p-1.5 sm:p-2 rounded bg-white/10 hover:bg-white/20 text-white" aria-label="Fullscreen" title="Fullscreen">
-                <ArrowsPointingOutIcon className="w-4 h-4 sm:w-5 sm:h-5" />
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleFullscreen();
+                }}
+                className="p-1.5 sm:p-2 rounded bg-white/10 hover:bg-white/20 text-white"
+                aria-label={isFullscreen ? "Exit fullscreen" : "Fullscreen"}
+                title={isFullscreen ? "Exit fullscreen" : "Fullscreen"}
+              >
+                {isFullscreen ? (
+                  <ArrowsPointingInIcon className="w-4 h-4 sm:w-5 sm:h-5" />
+                ) : (
+                  <ArrowsPointingOutIcon className="w-4 h-4 sm:w-5 sm:h-5" />
+                )}
               </button>
             </div>
           </div>

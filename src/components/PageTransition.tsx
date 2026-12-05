@@ -154,6 +154,7 @@ export default function PageTransition() {
 
   return (
     <div
+      data-pseudo-fs-hide="true"
       aria-live="polite"
       aria-busy={isPending}
       className="pointer-events-none fixed inset-x-0 top-0 z-[90]"

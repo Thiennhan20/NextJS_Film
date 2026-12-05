@@ -18,10 +18,18 @@ import {
 } from '@heroicons/react/24/outline'
 import api from '@/lib/axios'
 import useAuthStore from '@/store/useAuthStore'
-import { fetchVersionInfo, type VersionInfo } from '@/lib/versionService'
+import {
+  CURRENT_HASH,
+  fetchVersionInfo,
+  NOTIFICATION_VERSION_READ_HASH_KEY,
+  NOTIFIED_VERSION_HASH_KEY,
+  readCachedVersionUpdate,
+  syncCachedVersionUpdate,
+  type VersionInfo,
+} from '@/lib/versionService'
+import { VERSION_UPDATE_DETECTED_EVENT } from '@/lib/versionUtils'
 import { encodeCommentId } from '@/lib/hashids'
 
-const CURRENT_HASH = process.env.NEXT_PUBLIC_VERCEL_GIT_COMMIT_SHA || 'dev'
 const HEADER_DROPDOWN_OPEN_EVENT = 'header-dropdown-open'
 const NOTIFICATION_COUNT_POLL_MS = 300000 // 5 phút - giảm tải CPU Vercel (trước đây 60s)
 
@@ -198,42 +206,25 @@ export default function NotificationBell({ compact = false }: NotificationBellPr
     }
   }, [isAuthenticated, t])
 
-  const checkVersionNotification = useCallback(async () => {
-    let data: VersionInfo | null = null
-
-    // Attempt to read from localStorage cache first
-    const cachedUpdate = localStorage.getItem('cached_version_update')
-    if (cachedUpdate) {
-      try {
-        data = JSON.parse(cachedUpdate)
-      } catch {
-        // Ignore parse error
+  const checkVersionNotification = useCallback(async (force = false) => {
+    let liveData: VersionInfo | null = null
+    try {
+      liveData = await fetchVersionInfo(force)
+      if (liveData) {
+        syncCachedVersionUpdate(liveData)
       }
+    } catch {
+      // Fail silently and fall back to localStorage update cache if available.
     }
 
-    // If cache missed, fetch with deduplication and in-memory throttling
-    if (!data) {
-      try {
-        data = await fetchVersionInfo()
-        if (data) {
-          if (data.hash !== CURRENT_HASH) {
-            localStorage.setItem('cached_version_update', JSON.stringify(data))
-          } else {
-            localStorage.removeItem('cached_version_update')
-          }
-        }
-      } catch {
-        // Fail silently
-      }
-    }
-
+    const data = liveData ?? readCachedVersionUpdate()
     if (!data || !data.hash) {
       setVersionNotification(null)
       return
     }
 
-    const readHash = localStorage.getItem('notification_version_read_hash')
-    const notifiedHash = localStorage.getItem('notified_hash')
+    const readHash = localStorage.getItem(NOTIFICATION_VERSION_READ_HASH_KEY)
+    const notifiedHash = localStorage.getItem(NOTIFIED_VERSION_HASH_KEY)
     const message = data.changelog?.[0] || data.description
     const isCurrentVersion = data.hash === CURRENT_HASH || CURRENT_HASH === 'dev'
 
@@ -288,6 +279,14 @@ export default function NotificationBell({ compact = false }: NotificationBellPr
       window.clearInterval(intervalId)
     }
   }, [fetchUnreadCount, isAuthenticated])
+
+  useEffect(() => {
+    const onVersionDetected = () => {
+      checkVersionNotification(false)
+    }
+    window.addEventListener(VERSION_UPDATE_DETECTED_EVENT, onVersionDetected)
+    return () => window.removeEventListener(VERSION_UPDATE_DETECTED_EVENT, onVersionDetected)
+  }, [checkVersionNotification])
 
   useEffect(() => {
     if (!isOpen) return
@@ -347,7 +346,7 @@ export default function NotificationBell({ compact = false }: NotificationBellPr
     const hash = versionNotification?.metadata.versionHash
     if (!hash) return
 
-    localStorage.setItem('notification_version_read_hash', hash)
+    localStorage.setItem(NOTIFICATION_VERSION_READ_HASH_KEY, hash)
     setVersionNotification((prev) => prev ? { ...prev, read: true } : prev)
   }
 
@@ -441,7 +440,7 @@ export default function NotificationBell({ compact = false }: NotificationBellPr
     if (isAuthenticated) {
       await fetchNotifications()
     }
-    await checkVersionNotification()
+    await checkVersionNotification(true)
   }
 
   const handleMarkAllRead = async () => {
@@ -820,14 +819,31 @@ export default function NotificationBell({ compact = false }: NotificationBellPr
                   <div className="mb-6 text-center text-sm text-gray-300 whitespace-pre-wrap">
                     {selectedVersionNotification.metadata.versionMessage || t('versionPreview')}
                   </div>
-                  <div className="flex justify-center">
+                  <div className="flex gap-3">
                     <button
                       type="button"
                       onClick={() => setSelectedVersionNotification(null)}
-                      className="w-full rounded-xl bg-gray-800 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-gray-700 focus:outline-none focus:ring-2 focus:ring-gray-600"
+                      className="flex-1 rounded-xl bg-gray-800 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-gray-700 focus:outline-none focus:ring-2 focus:ring-gray-600"
                     >
                       {t('close')}
                     </button>
+                    {selectedVersionNotification.metadata.versionHash &&
+                      selectedVersionNotification.metadata.versionHash !== CURRENT_HASH &&
+                      CURRENT_HASH !== 'dev' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextHash = selectedVersionNotification.metadata.versionHash
+                            if (nextHash) {
+                              localStorage.setItem(NOTIFIED_VERSION_HASH_KEY, nextHash)
+                            }
+                            window.location.reload()
+                          }}
+                          className="flex-1 rounded-xl bg-gradient-to-r from-red-600 to-orange-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:from-red-500 hover:to-orange-500 focus:outline-none focus:ring-2 focus:ring-red-500"
+                        >
+                          {t('reload')}
+                        </button>
+                    )}
                   </div>
                 </div>
               </motion.div>

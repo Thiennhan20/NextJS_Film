@@ -15,6 +15,8 @@ import useAuthHydrated from '@/store/useAuthHydrated'
 import Link from 'next/link'
 import { useLocale, useTranslations } from 'next-intl'
 import { usePathname, useSearchParams } from 'next/navigation'
+import { CURRENT_HASH } from '@/lib/versionService'
+import { formatShortVersionHash } from '@/lib/versionUtils'
 
 const languages = [
   { code: 'en', fullCode: 'en-US', label: 'English', shortLabel: 'EN' },
@@ -243,7 +245,7 @@ export default function SettingsClient() {
                     <p className="text-gray-400 text-xs sm:text-sm mb-1">{t('webVersion')}</p>
                     <div className="flex items-center gap-2">
                       <p className="text-white font-mono text-sm sm:text-base">
-                        #{process.env.NEXT_PUBLIC_VERCEL_GIT_COMMIT_SHA?.substring(0, 7) || 'dev'}
+                        #{formatShortVersionHash(CURRENT_HASH)}
                       </p>
                     </div>
                   </div>

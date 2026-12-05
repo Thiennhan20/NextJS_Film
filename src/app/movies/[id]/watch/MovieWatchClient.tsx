@@ -130,8 +130,8 @@ export default function MovieWatchClient({ id }: MovieWatchClientProps) {
   }
 
   return (
-    <main className="relative min-h-screen overflow-hidden bg-[#050607] pb-10 text-white">
-      <div className="relative z-10 mx-auto max-w-[1440px] px-4 pb-4 pt-16 sm:px-6 lg:px-8">
+    <main className="watch-player-main relative min-h-screen overflow-hidden bg-[#050607] pb-10 text-white">
+      <div className="watch-player-stack relative z-10 mx-auto max-w-[1440px] px-4 pb-4 pt-16 sm:px-6 lg:px-8">
         <div>
           {type === 'movie' ? (
             <WatchNowMovies movie={playerMovie} />
