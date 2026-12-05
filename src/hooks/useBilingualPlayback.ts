@@ -670,6 +670,13 @@ export function useBilingualPlayback({
     };
 
     const onForceSync = () => syncTime(true);
+    const onWebKitEndFullscreen = () => {
+      syncTime(true);
+      if (!videoEl.paused && !videoEl.ended) {
+        if (rafId !== null) cancelAnimationFrame(rafId);
+        rafId = requestAnimationFrame(tick);
+      }
+    };
     const onTimeUpdateSync = () => syncTime(false);
 
     syncTime(true);
@@ -681,6 +688,7 @@ export function useBilingualPlayback({
     videoEl.addEventListener('seeked', onForceSync);
     videoEl.addEventListener('seeking', onForceSync);
     videoEl.addEventListener('loadeddata', onForceSync);
+    videoEl.addEventListener('webkitendfullscreen', onWebKitEndFullscreen);
     videoEl.addEventListener('play', onPlay);
     videoEl.addEventListener('playing', onPlay);
     videoEl.addEventListener('pause', onPauseOrEnd);
@@ -692,6 +700,7 @@ export function useBilingualPlayback({
       videoEl.removeEventListener('seeked', onForceSync);
       videoEl.removeEventListener('seeking', onForceSync);
       videoEl.removeEventListener('loadeddata', onForceSync);
+      videoEl.removeEventListener('webkitendfullscreen', onWebKitEndFullscreen);
       videoEl.removeEventListener('play', onPlay);
       videoEl.removeEventListener('playing', onPlay);
       videoEl.removeEventListener('pause', onPauseOrEnd);
@@ -741,6 +750,9 @@ export function useBilingualPlayback({
     enOffsetSec,
     subscribeActiveTexts,
     getActiveTextsSnapshot,
+    alignedSegments,
+    viCues,
+    enCues,
     viLoadedCount: viCues.length,
     enLoadedCount: enCues.length,
     viLoading,

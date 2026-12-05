@@ -68,15 +68,82 @@ export function getNativeFullscreenElement(doc: FullscreenDocumentLike | undefin
 }
 
 /**
+ * Returns whether WebKit native video playback (iOS AVPlayer fullscreen) is active.
+ */
+export function isVideoElementNativeFullscreen(video: WebKitVideoLike | null | undefined): boolean {
+  if (!video) return false;
+  return Boolean(video.webkitDisplayingFullscreen || video.webkitPresentationMode === 'fullscreen');
+}
+
+/**
  * Returns whether either a DOM fullscreen element or a WebKit native video player is fullscreen.
  */
 export function isAnyNativeFullscreen(
   doc: FullscreenDocumentLike | undefined,
   video: WebKitVideoLike | null | undefined
 ): boolean {
-  if (getNativeFullscreenElement(doc)) return true;
-  if (!video) return false;
-  return Boolean(video.webkitDisplayingFullscreen || video.webkitPresentationMode === 'fullscreen');
+  return Boolean(getNativeFullscreenElement(doc) || isVideoElementNativeFullscreen(video));
+}
+
+export interface ManagedCuePayload {
+  start: number;
+  end: number;
+  text: string;
+}
+
+export interface ManagedTextTrackLike<TCue = unknown> {
+  mode: 'disabled' | 'hidden' | 'showing';
+  cues: ArrayLike<TCue> | null;
+  addCue: (cue: TCue) => void;
+  removeCue: (cue: TCue) => void;
+}
+
+/**
+ * Replaces cues on an HTML5 TextTrack and updates its visibility mode cleanly.
+ * Switches temporarily to `'hidden'` before mutating cues so `track.cues` is active in WebKit.
+ */
+export function syncManagedNativeTextTrack<TCue>(options: {
+  track: ManagedTextTrackLike<TCue>;
+  cues: readonly ManagedCuePayload[];
+  desiredMode: 'showing' | 'hidden' | 'disabled';
+  createCue: (start: number, end: number, text: string) => TCue;
+  syncCues?: boolean;
+}): void {
+  const { track, cues, desiredMode, createCue, syncCues = true } = options;
+
+  if (syncCues) {
+    if (track.mode === 'disabled' && cues.length > 0) {
+      track.mode = 'hidden';
+    }
+
+    const existing = track.cues;
+    if (existing && existing.length > 0) {
+      for (let i = existing.length - 1; i >= 0; i -= 1) {
+        try {
+          track.removeCue(existing[i]);
+        } catch {
+          // Ignore cue removal errors if track already reset by browser.
+        }
+      }
+    }
+
+    for (const item of cues) {
+      if (!Number.isFinite(item.start) || !Number.isFinite(item.end)) continue;
+      const start = Math.max(0, item.start);
+      const end = Math.max(0, item.end);
+      if (end <= start || !item.text) continue;
+      try {
+        track.addCue(createCue(start, end, item.text));
+      } catch {
+        // Ignore malformed cue ranges or unattached track errors.
+      }
+    }
+  }
+
+  const nextMode = cues.length === 0 ? 'disabled' : desiredMode;
+  if (track.mode !== nextMode) {
+    track.mode = nextMode;
+  }
 }
 
 type FullscreenMethod = () => Promise<void> | void;
@@ -181,13 +248,17 @@ export function exitNativeFullscreen(
  */
 export function enterNativeVideoFullscreen(video: WebKitVideoLike | null | undefined): boolean {
   if (!video) return false;
-  if (typeof video.webkitEnterFullscreen === 'function') {
-    video.webkitEnterFullscreen();
-    return true;
-  }
-  if (typeof video.webkitSetPresentationMode === 'function') {
-    video.webkitSetPresentationMode('fullscreen');
-    return true;
+  try {
+    if (typeof video.webkitEnterFullscreen === 'function') {
+      video.webkitEnterFullscreen();
+      return true;
+    }
+    if (typeof video.webkitSetPresentationMode === 'function') {
+      video.webkitSetPresentationMode('fullscreen');
+      return true;
+    }
+  } catch {
+    return false;
   }
   return false;
 }

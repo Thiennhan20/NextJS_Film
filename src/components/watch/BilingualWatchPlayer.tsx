@@ -13,6 +13,8 @@ import {
   type BilingualSubDisplayMode,
   type BilingualSubtitleSettings,
 } from '@/lib/bilingual';
+import { isAppleTouchDevice } from '@/components/common/video-player/fullscreenUtils';
+import { buildNativeBilingualCues } from '@/lib/vttBilingual';
 import { useBilingualPlayback, type BilingualInitialPreferences } from '@/hooks/useBilingualPlayback';
 import type { AudioSettings } from '@/lib/audioUtils';
 import type { BilingualResolveStatus } from '@/hooks/useBilingualSources';
@@ -240,6 +242,34 @@ function BilingualSourcePlayback({ candidate, videoEl, preferences, subMode, pos
     videoEl, sourceKey: candidate.playableUrl, viCandidates, enCandidates, isActive: true,
     subMode, initialPreferences: preferences,
   });
+  const [isIosClient, setIsIosClient] = useState(false);
+  useEffect(() => {
+    setIsIosClient(isAppleTouchDevice(navigator));
+  }, []);
+  const nativeBilingualCues = useMemo(
+    () =>
+      isIosClient
+        ? buildNativeBilingualCues({
+            mode: subMode,
+            order: playback.stackOrder,
+            alignedSegments: playback.alignedSegments,
+            viCues: playback.viCues,
+            enCues: playback.enCues,
+            viOffsetSec: playback.viOffsetSec,
+            enOffsetSec: playback.enOffsetSec,
+          })
+        : undefined,
+    [
+      isIosClient,
+      subMode,
+      playback.stackOrder,
+      playback.alignedSegments,
+      playback.viCues,
+      playback.enCues,
+      playback.viOffsetSec,
+      playback.enOffsetSec,
+    ]
+  );
   const bilingualSubtitleSettings: BilingualSubtitleSettings = useMemo(() => ({
     visible: subMode !== 'off',
     canToggleStackOrder: subMode === 'both',
@@ -396,6 +426,7 @@ function BilingualSourcePlayback({ candidate, videoEl, preferences, subMode, pos
       onAudioSettingsChange={onAudioSettingsChange}
       subMode={subMode}
       subtitleOverlay={subtitleOverlay}
+      nativeBilingualCues={nativeBilingualCues}
     />
   );
 }

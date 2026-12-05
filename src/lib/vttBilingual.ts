@@ -773,3 +773,81 @@ export function mergeBilingualToVtt(options: {
 
   return out.join('\n');
 }
+
+export interface NativeTextTrackCueItem {
+  start: number;
+  end: number;
+  text: string;
+}
+
+/**
+ * Builds plain-text bilingual cue payloads (`start`, `end`, `text`) for native HTML5 TextTrack / iOS AVPlayer.
+ * Reuses precomputed `alignedSegments` in `'both'` mode to avoid duplicating alignment work.
+ */
+export function buildNativeBilingualCues(options: {
+  mode: 'off' | 'vi' | 'en' | 'both';
+  order?: BilingualOrder;
+  alignedSegments?: AlignedBilingualCue[];
+  viCues?: SubtitleCue[];
+  enCues?: SubtitleCue[];
+  viOffsetSec?: number;
+  enOffsetSec?: number;
+}): NativeTextTrackCueItem[] {
+  const {
+    mode,
+    order = 'en-top',
+    alignedSegments,
+    viCues = [],
+    enCues = [],
+    viOffsetSec = 0,
+    enOffsetSec = 0,
+  } = options;
+
+  if (mode === 'off') return [];
+
+  const segments =
+    mode === 'both'
+      ? (alignedSegments ??
+        buildAlignedBilingualCues({
+          viCues,
+          enCues,
+          viOffsetSec,
+          enOffsetSec,
+          flattenLines: true,
+          stripSdh: true,
+        }))
+      : buildAlignedBilingualCues({
+          viCues: mode === 'vi' ? viCues : [],
+          enCues: mode === 'en' ? enCues : [],
+          viOffsetSec,
+          enOffsetSec,
+          flattenLines: true,
+          stripSdh: true,
+        });
+
+  const result: NativeTextTrackCueItem[] = [];
+  for (const seg of segments) {
+    if (!Number.isFinite(seg.start) || !Number.isFinite(seg.end)) continue;
+    const start = Math.max(0, seg.start);
+    const end = Math.max(0, seg.end);
+    if (end - start < 0.05) continue;
+
+    const showEn = mode === 'both' || mode === 'en';
+    const showVi = mode === 'both' || mode === 'vi';
+    const enText = showEn ? seg.enText.trim() : '';
+    const viText = showVi ? seg.viText.trim() : '';
+    const lines =
+      order === 'vi-top'
+        ? [viText, enText].filter(Boolean)
+        : [enText, viText].filter(Boolean);
+    if (!lines.length) continue;
+
+    result.push({
+      start,
+      end,
+      text: lines.join('\n'),
+    });
+  }
+
+  return result;
+}

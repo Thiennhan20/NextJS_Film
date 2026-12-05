@@ -10,10 +10,15 @@ import {
   exitNativeFullscreen,
   getNativeFullscreenElement,
   isAnyNativeFullscreen,
+  isAppleTouchDevice,
   isSafariOrAppleMobile,
+  isVideoElementNativeFullscreen,
   requestContainerFullscreenWithFallback,
+  syncManagedNativeTextTrack,
+  type ManagedTextTrackLike,
   type WebKitVideoLike,
 } from "./fullscreenUtils";
+import type { NativeTextTrackCueItem } from "@/lib/vttBilingual";
 import api from '@/lib/axios';
 import { createClientCleanPlaylistUrl } from '@/lib/hlsProxy';
 import { useRecentlyWatchedStore } from '@/store/useRecentlyWatchedStore';
@@ -115,6 +120,8 @@ export interface EnhancedMoviePlayerProps {
   subtitleOverlay?: React.ReactNode;
   /** Suppress embedded HLS WebVTT captions when custom subtitle overlay is managing captions */
   disableNativeSubtitles?: boolean;
+  /** Merged plain-text cues injected into an HTML5 TextTrack during iOS native AVPlayer fullscreen */
+  nativeBilingualCues?: NativeTextTrackCueItem[];
   /** Opt-in resolution picker inside PlayerSettings when multiple visually distinct qualities exist */
   enableQualityMenu?: boolean;
   /** External per-quality stream labels for providers serving separate URLs per resolution */
@@ -636,7 +643,7 @@ function computeSizeAwareAutoCap(
 
 // ─── Component ────────────────────────────────────────────────────
 const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProps>(
-  ({ src, poster, autoPlay = false, onError, movieId, server, audio, title, season, episode, isTVShow = false, userId, viewerMode = false, onToggleChat, isStreamingRoom = false, fullscreenTarget, hostHasPlayed = false, chatUnreadCount = 0, waitingForHost = false, waitReason, onVideoEnded, endOverlay, watchUrl, cleanHlsInBrowser = false, latestWatchUrl, savedDuration, savedTime, savedWatchUrl, onUpdateSource, onSkipUpdateSource, hasLoadedSavedProgress, audioSettings, onAudioSettingsChange, onTogglePlaylist, showPlaylist = false, externalSubtitles, subtitleOverlay, disableNativeSubtitles = false, enableQualityMenu = false, externalQualityOptions, activeExternalQualityIndex, onExternalQualityChange, bilingualSubtitleSettings, subMode, bilingualMeta, originalLanguage }, ref) => {
+  ({ src, poster, autoPlay = false, onError, movieId, server, audio, title, season, episode, isTVShow = false, userId, viewerMode = false, onToggleChat, isStreamingRoom = false, fullscreenTarget, hostHasPlayed = false, chatUnreadCount = 0, waitingForHost = false, waitReason, onVideoEnded, endOverlay, watchUrl, cleanHlsInBrowser = false, latestWatchUrl, savedDuration, savedTime, savedWatchUrl, onUpdateSource, onSkipUpdateSource, hasLoadedSavedProgress, audioSettings, onAudioSettingsChange, onTogglePlaylist, showPlaylist = false, externalSubtitles, subtitleOverlay, disableNativeSubtitles = false, nativeBilingualCues, enableQualityMenu = false, externalQualityOptions, activeExternalQualityIndex, onExternalQualityChange, bilingualSubtitleSettings, subMode, bilingualMeta, originalLanguage }, ref) => {
     const innerRef = useRef<HTMLVideoElement>(null);
     const hlsRef = useRef<Hls | null>(null);
     const innerContainerRef = useRef<HTMLDivElement>(null);
@@ -688,6 +695,9 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       }
     }, [audio, subMode, bilingualSubtitleSettings]);
     const applyExternalSubtitleModesRef = useRef<(() => void) | null>(null);
+    const nativeBilingualTrackRef = useRef<TextTrack | null>(null);
+    const lastSyncedNativeCuesRef = useRef<readonly NativeTextTrackCueItem[] | null>(null);
+    const syncNativeBilingualTrackRef = useRef<((forceShowing?: boolean) => void) | null>(null);
     const t = useTranslations('Watch');
     const router = useRouter();
 
@@ -863,6 +873,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
     const qualityRecoveryTimer = useRef<NodeJS.Timeout | null>(null);
     const [showControls, setShowControls] = useState(true);
     const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
+    const [isNativeVideoFullscreen, setIsNativeVideoFullscreen] = useState(false);
     const [isPseudoFullscreen, setIsPseudoFullscreen] = useState(false);
     const isFullscreen = isNativeFullscreen || isPseudoFullscreen;
     const preferPseudoFullscreen = Boolean(subtitleOverlay || disableNativeSubtitles);
@@ -1153,7 +1164,8 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       const video = getVideo(ref, innerRef);
       const handleFullscreenChange = () => {
         const currentVideo = (getVideo(ref, innerRef) || video) as WebKitVideoLike | null;
-        const fs = isAnyNativeFullscreen(document, currentVideo);
+        const videoFs = isVideoElementNativeFullscreen(currentVideo);
+        const fs = Boolean(getNativeFullscreenElement(document) || videoFs);
         if (fs) {
           if (pseudoFallbackTimerRef.current) {
             clearTimeout(pseudoFallbackTimerRef.current);
@@ -1161,6 +1173,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
           }
           setIsPseudoFullscreen(false);
         }
+        setIsNativeVideoFullscreen(videoFs);
         setIsNativeFullscreen(fs);
       };
       document.addEventListener('fullscreenchange', handleFullscreenChange);
@@ -1227,10 +1240,6 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         video.setAttribute('x5-video-player-fullscreen', 'true');
         video.controls = false;
 
-        const preventDefault = (e: Event) => { e.preventDefault(); e.stopPropagation(); };
-        video.addEventListener('webkitbeginfullscreen', preventDefault);
-        video.addEventListener('webkitendfullscreen', preventDefault);
-
         video.style.appearance = 'none';
         video.style.webkitAppearance = 'none';
         video.style.userSelect = 'none';
@@ -1238,10 +1247,15 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         (video.style as CSSStyleDeclaration & { webkitTouchCallout?: string; webkitTapHighlightColor?: string }).webkitTouchCallout = 'none';
         (video.style as CSSStyleDeclaration & { webkitTouchCallout?: string; webkitTapHighlightColor?: string }).webkitTapHighlightColor = 'transparent';
 
-        return () => {
-          video.removeEventListener('webkitbeginfullscreen', preventDefault);
-          video.removeEventListener('webkitendfullscreen', preventDefault);
-        };
+        if (!isAppleTouchDevice(navigator)) {
+          const preventDefault = (e: Event) => { e.preventDefault(); e.stopPropagation(); };
+          video.addEventListener('webkitbeginfullscreen', preventDefault);
+          video.addEventListener('webkitendfullscreen', preventDefault);
+          return () => {
+            video.removeEventListener('webkitbeginfullscreen', preventDefault);
+            video.removeEventListener('webkitendfullscreen', preventDefault);
+          };
+        }
       }
     }, [ref]);
 
@@ -1980,11 +1994,14 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         const mode = (video as unknown as { webkitPresentationMode?: string }).webkitPresentationMode;
         setIsPiPActive(mode === "picture-in-picture");
         if (mode === "picture-in-picture") {
+          setIsNativeVideoFullscreen(false);
           setIsPseudoFullscreen(false);
         } else if (mode === "fullscreen") {
+          setIsNativeVideoFullscreen(true);
           setIsPseudoFullscreen(false);
           setIsNativeFullscreen(true);
         } else if (mode === "inline") {
+          setIsNativeVideoFullscreen(false);
           setIsNativeFullscreen(Boolean(getNativeFullscreenElement(document)));
         }
       };
@@ -2099,6 +2116,69 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       };
     }, [externalSubtitles, t]);
 
+    // ─── Sync iOS native TextTrack cues for AVPlayer fullscreen/PiP ──
+    useEffect(() => {
+      const video = getVideo(ref, innerRef);
+      if (!video) return;
+
+      const applySync = (forceShowing = false) => {
+        const existingTrack = nativeBilingualTrackRef.current;
+        const tracksArray = Array.from(video.textTracks || []);
+        const attached = Boolean(existingTrack && tracksArray.includes(existingTrack));
+
+        if (!nativeBilingualCues) {
+          if (existingTrack && attached) {
+            existingTrack.mode = 'disabled';
+          }
+          lastSyncedNativeCuesRef.current = null;
+          return;
+        }
+
+        if (typeof VTTCue === 'undefined' || typeof video.addTextTrack !== 'function') {
+          return;
+        }
+
+        let track = attached ? existingTrack : null;
+        if (!track) {
+          track = video.addTextTrack('subtitles', 'Song ngữ (EN/VI)', subMode === 'en' ? 'en' : 'vi');
+          nativeBilingualTrackRef.current = track;
+          lastSyncedNativeCuesRef.current = null;
+        }
+
+        const isNativeDisplayActive =
+          forceShowing ||
+          isNativeVideoFullscreen ||
+          isPiPActive ||
+          isVideoElementNativeFullscreen(video as unknown as WebKitVideoLike);
+
+        const desiredMode: 'showing' | 'hidden' | 'disabled' =
+          subMode === 'off' || nativeBilingualCues.length === 0
+            ? 'disabled'
+            : isNativeDisplayActive
+              ? 'showing'
+              : 'hidden';
+
+        const syncCues = lastSyncedNativeCuesRef.current !== nativeBilingualCues;
+        syncManagedNativeTextTrack({
+          track: track as unknown as ManagedTextTrackLike<TextTrackCue>,
+          cues: nativeBilingualCues,
+          desiredMode,
+          createCue: (start, end, text) => new VTTCue(start, end, text),
+          syncCues,
+        });
+        lastSyncedNativeCuesRef.current = nativeBilingualCues;
+      };
+
+      syncNativeBilingualTrackRef.current = applySync;
+      applySync(false);
+
+      return () => {
+        if (syncNativeBilingualTrackRef.current === applySync) {
+          syncNativeBilingualTrackRef.current = null;
+        }
+      };
+    }, [nativeBilingualCues, isNativeVideoFullscreen, isPiPActive, subMode, src, ref]);
+
     // ─── Sync HTML5 TextTracks / HLS subtitleTrack mode ──────────
     useEffect(() => {
       const video = getVideo(ref, innerRef);
@@ -2109,6 +2189,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
           const tracks = video.textTracks;
           for (let i = 0; i < tracks.length; i += 1) {
             const tr = tracks[i];
+            if (tr === nativeBilingualTrackRef.current) continue;
             if (tr.mode !== 'disabled') {
               tr.mode = 'disabled';
             }
@@ -2117,6 +2198,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
             hlsRef.current.subtitleDisplay = false;
             hlsRef.current.subtitleTrack = -1;
           }
+          syncNativeBilingualTrackRef.current?.(false);
           return;
         }
         if (resolvedSubtitles.length > 0) {
@@ -2764,6 +2846,9 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
           await ve.requestPictureInPicture();
         } else if (ve.webkitSetPresentationMode) {
           const mode = ve.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture';
+          if (mode === 'picture-in-picture') {
+            syncNativeBilingualTrackRef.current?.(true);
+          }
           ve.webkitSetPresentationMode(mode);
         }
       } catch (err) {
@@ -2795,6 +2880,14 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         if (pseudoFallbackTimerRef.current) {
           clearTimeout(pseudoFallbackTimerRef.current);
           pseudoFallbackTimerRef.current = null;
+        }
+        const isIos = typeof navigator !== 'undefined' && isAppleTouchDevice(navigator);
+        if (isIos) {
+          // Approach B on iOS: use native AVPlayer fullscreen and expose merged EN/VI VTTCue track.
+          syncNativeBilingualTrackRef.current?.(true);
+          if (enterNativeVideoFullscreen(video)) {
+            return;
+          }
         }
         if (preferPseudoFullscreen) {
           setIsPseudoFullscreen(true);
@@ -3065,7 +3158,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
           ))}
         </video>
 
-        {subtitleOverlay ? (
+        {subtitleOverlay && !isNativeVideoFullscreen ? (
           <div
             className="pointer-events-none absolute inset-x-0 z-[8] flex justify-center px-4 sm:px-8"
             style={{
