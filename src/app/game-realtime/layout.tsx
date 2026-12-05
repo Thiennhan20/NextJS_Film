@@ -8,7 +8,7 @@ export const metadata: Metadata = {
     title: '⚔️ Đấu Trường Đoán Số 1v1 Realtime — Thách Đấu Bạn Bè Ngay!',
     description:
       'Bulls & Cows thời gian thực trên ENTN. Đoán trúng 4 số bí mật trước đối thủ, so tài trí tuệ và leo rank Elo!',
-    url: 'https://moviesaw.vercel.app/game-realtime',
+    url: 'https://entn.win/game-realtime',
     siteName: 'ENTN',
     images: [
       {

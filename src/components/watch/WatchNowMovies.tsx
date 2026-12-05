@@ -20,6 +20,21 @@ import { extractOriginalUrl, prepareHlsPlayerSource } from '@/lib/hlsProxy'
 import WatchNowMoviesServer1 from './WatchNowMoviesServer1'
 import WatchNowMoviesServer2 from './WatchNowMoviesServer2'
 import WatchNowMoviesServer3 from './WatchNowMoviesServer3'
+import BilingualWatchPlayer from './BilingualWatchPlayer'
+import BilingualSidebarSection from './BilingualSidebarSection'
+import { useBilingualSources } from '@/hooks/useBilingualSources'
+import { useBilingualPreferences, useBilingualSubMode } from '@/hooks/useBilingualPlayback'
+import {
+  isBilingualServer,
+  isStandardServer,
+  resolveInitialWatchServer,
+  subModeToAudioKey,
+  type BilingualServerKey,
+  type BilingualSubDisplayMode,
+  type BilingualSubPosition,
+  type SavedBilingualMeta,
+  type WatchServerKey,
+} from '@/lib/bilingual'
 import { SignalIcon as Radio, ArrowPathIcon as Loader2, ServerIcon, InformationCircleIcon } from '@heroicons/react/24/outline'
 import { useTranslations } from 'next-intl'
 import api from '@/lib/axios'
@@ -40,6 +55,7 @@ interface Movie {
   trailer: string;
   movieUrl: string;
   scenes: string[];
+  originalLanguage?: string;
 }
 
 interface WatchNowMoviesProps {
@@ -49,6 +65,7 @@ interface WatchNowMoviesProps {
 export default function WatchNowMovies({ movie }: WatchNowMoviesProps) {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const userId = useAuthStore((s) => (s.user as any)?.id || (s.user as any)?._id)
+  const isAuthChecked = useAuthStore((s) => s.isAuthChecked)
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
   const [streamPopup, setStreamPopup] = useState<{ type: 'auth' } | { type: 'duplicate', roomId: string } | null>(null)
   const [isCheckingStream, setIsCheckingStream] = useState(false)
@@ -57,24 +74,100 @@ export default function WatchNowMovies({ movie }: WatchNowMoviesProps) {
   const t = useTranslations('Watch');
   const tStreaming = useTranslations('StreamingLobby');
 
-  const [selectedServer, setSelectedServer] = useState<'server1' | 'server2' | 'server3'>('server1');
+  const [selectedServer, setSelectedServer] = useState<WatchServerKey>(() =>
+    resolveInitialWatchServer(searchParams.get('server'))
+  );
   const hasInitialized = useRef(false);
   const playerWrapperRef = useRef<HTMLDivElement>(null);
 
   // Read audio parameter from URL
   const audioFromUrl = searchParams.get('audio');
+  const isBilingualMode = isBilingualServer(selectedServer);
+
+  const [selectedAudio, setSelectedAudio] = useState<'vietsub' | 'dubbed' | null>(() => {
+    if (audioFromUrl === 'dubbed' || audioFromUrl === 'vietsub') {
+      return audioFromUrl;
+    }
+    return null;
+  });
+
+  // Instant Playback States (declared before useBilingualSources so quick-check can inspect saved bilingualMeta)
+  const [savedProgress, setSavedProgress] = useState<{
+    currentTime: number;
+    watchUrl: string;
+    audio?: string;
+    subMode?: string | null;
+    subStackOrder?: string | null;
+    subOffset?: number;
+    duration?: number;
+    subViOffset?: number;
+    subEnOffset?: number;
+    subViTrack?: number;
+    subEnTrack?: number;
+    bilingualMeta?: SavedBilingualMeta | null;
+  } | null>(null);
+  const isBilingualTarget = isBilingualMode || isBilingualServer(searchParams.get('server'));
+  const targetAudio = isBilingualTarget ? 'bilingual'
+    : selectedAudio || (audioFromUrl === 'dubbed' ? 'dubbed' : 'vietsub');
+  const progressKey = [movie.id, targetAudio, userId || 'guest'].join(':');
+  const [loadedProgressKey, setLoadedProgressKey] = useState('');
+  const hasLoadedSavedProgress = isAuthChecked && loadedProgressKey === progressKey;
+
+
+  const bilingual = useBilingualSources({
+    type: 'movie',
+    tmdbId: movie.id,
+    enabled: isBilingualMode,
+    savedMeta: hasLoadedSavedProgress && isBilingualMode ? (savedProgress?.bilingualMeta || null) : null,
+    waitForSavedProgress: !isAuthChecked || !hasLoadedSavedProgress,
+    preferQuickCheck: isBilingualMode && Boolean(savedProgress?.bilingualMeta?.rawUrl),
+  });
+
+  const [subPosition, setSubPosition] = useState<BilingualSubPosition>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const stored = localStorage.getItem('ntn_sub_position');
+        if (stored === 'bottom' || stored === 'raised' || stored === 'top') return stored;
+      } catch {}
+    }
+    return 'bottom';
+  });
+
+  const handlePositionChange = useCallback((pos: BilingualSubPosition) => {
+    setSubPosition(pos);
+    try {
+      localStorage.setItem('ntn_sub_position', pos);
+    } catch {}
+  }, []);
+
+  const { subMode: bilingualSubMode, selectSubMode: applyBilingualSubMode } = useBilingualSubMode({
+    isBilingualMode,
+    audioFromUrl,
+    hasLoadedSavedProgress,
+    savedSubMode: savedProgress?.subMode,
+    progressKey,
+    bilingualStatus: bilingual.status,
+    hasViSub: bilingual.data?.hasViSub,
+    hasEnSub: bilingual.data?.hasEnSub,
+    hasBilingualData: Boolean(bilingual.data),
+  });
 
   // Cập nhật URL khi thay đổi server
-  const updateServerInUrl = (server: 'server1' | 'server2' | 'server3') => {
+  const updateServerInUrl = (server: WatchServerKey, overrideSubMode?: BilingualSubDisplayMode) => {
     const params = new URLSearchParams(searchParams.toString());
     const currentServer = searchParams.get('server');
 
-    // Chỉ cập nhật nếu server thực sự thay đổi
-    if (currentServer !== server) {
-      params.set('server', server);
-      const newUrl = `${window.location.pathname}${params.toString() ? '?' + params.toString() : ''}`;
+    params.set('server', server);
+    if (isBilingualServer(server)) {
+      params.set('audio', subModeToAudioKey(overrideSubMode ?? bilingualSubMode));
+    } else if (server === 'server1' || server === 'server3') {
+      const nextAudio = selectedAudio || (movieLinks.vietsub ? 'vietsub' : movieLinks.dubbed ? 'dubbed' : 'vietsub');
+      params.set('audio', nextAudio);
+    }
 
-      // Nếu đang từ server khác về server1, sử dụng replace để không tạo history entry mới
+    const newUrl = `${window.location.pathname}${params.toString() ? '?' + params.toString() : ''}`;
+
+    if (currentServer !== server || isBilingualServer(server)) {
       if (currentServer !== 'server1' && server === 'server1') {
         router.replace(newUrl, { scroll: false });
       } else {
@@ -84,10 +177,21 @@ export default function WatchNowMovies({ movie }: WatchNowMoviesProps) {
   };
 
   // Cập nhật server và URL
-  const handleServerChange = (server: 'server1' | 'server2' | 'server3') => {
+  const handleServerChange = (server: WatchServerKey) => {
     if (selectedServer !== server) {
       setSelectedServer(server);
       updateServerInUrl(server);
+    }
+  };
+
+  const handleSelectBilingualSubMode = (mode: BilingualSubDisplayMode) => {
+    const nextAudioKey = applyBilingualSubMode(mode);
+    setSavedProgress((prev) => (prev ? { ...prev, subMode: mode } : prev));
+    if (isBilingualMode) {
+      const params = new URLSearchParams(searchParams.toString());
+      params.set('server', selectedServer);
+      params.set('audio', nextAudioKey);
+      router.replace(`${window.location.pathname}?${params.toString()}`, { scroll: false });
     }
   };
 
@@ -99,30 +203,29 @@ export default function WatchNowMovies({ movie }: WatchNowMoviesProps) {
   });
   const [movieLinksLoading, setMovieLinksLoading] = useState(false);
   const [apiSearchCompleted, setApiSearchCompleted] = useState(false);
-  const [selectedAudio, setSelectedAudio] = useState<'vietsub' | 'dubbed' | null>(() => {
-    if (audioFromUrl === 'dubbed' || audioFromUrl === 'vietsub') {
-      return audioFromUrl;
-    }
-    return null;
-  });
 
-  // Instant Playback States
-  const [savedProgress, setSavedProgress] = useState<{ currentTime: number; watchUrl: string; audio?: string } | null>(null);
-  const [hasLoadedSavedProgress, setHasLoadedSavedProgress] = useState(false);
+
+  // Instant Playback Active URL States
   const [activeWatchUrl, setActiveWatchUrl] = useState<string>('');
   const [isSavedLinkFatalError, setIsSavedLinkFatalError] = useState(false);
 
-  // Load Saved Progress on mount and on selectedAudio / audioFromUrl change
+  // Load Saved Progress once auth state is settled and on targetAudio change
   useEffect(() => {
+    if (!isAuthChecked) return;
     let cancelled = false;
     async function loadProgress() {
-      setHasLoadedSavedProgress(false);
-
-      const targetAudio = selectedAudio || (audioFromUrl === 'dubbed' || audioFromUrl === 'vietsub' ? audioFromUrl : null) || 'vietsub';
-
       let savedTime = 0;
       let savedWatchUrl = '';
       let savedAudio = '';
+      let savedSubMode: string | null = null;
+      let savedSubStackOrder: string | null = null;
+      let savedSubOffset = 0;
+      let savedDuration = 0;
+      let viOffset: number | undefined;
+      let enOffset: number | undefined;
+      let savedSubViTrack = 0;
+      let savedSubEnTrack = 0;
+      let savedBilingualMeta: SavedBilingualMeta | null = null;
 
       if (userId) {
         try {
@@ -132,9 +235,19 @@ export default function WatchNowMovies({ movie }: WatchNowMoviesProps) {
           }
           const resp = await api.get('/recently-watched', { params });
           if (cancelled) return;
-          savedTime = resp.data?.item?.currentTime || 0;
-          savedWatchUrl = resp.data?.item?.watchUrl || '';
-          savedAudio = resp.data?.item?.audio || '';
+          const item = resp.data?.item;
+          savedTime = item?.currentTime || 0;
+          savedWatchUrl = item?.watchUrl || '';
+          savedAudio = item?.audio || '';
+          savedSubMode = item?.subMode ?? null;
+          savedSubStackOrder = item?.subStackOrder ?? null;
+          savedDuration = item?.duration || 0;
+          viOffset = item?.subViOffset;
+          enOffset = item?.subEnOffset;
+          savedSubOffset = typeof item?.subOffset === 'number' ? item.subOffset : 0;
+          savedSubViTrack = typeof item?.subViTrack === 'number' ? item.subViTrack : 0;
+          savedSubEnTrack = typeof item?.subEnTrack === 'number' ? item.subEnTrack : 0;
+          savedBilingualMeta = item?.bilingualMeta || null;
         } catch { /* ignore */ }
       } else {
         const keyWithAudio = `movie-progress-${movie.id}-${targetAudio}`;
@@ -159,12 +272,27 @@ export default function WatchNowMovies({ movie }: WatchNowMoviesProps) {
             savedTime = pd.currentTime || 0;
             savedWatchUrl = pd.watchUrl || '';
             savedAudio = pd.audio || targetAudio;
+            savedSubMode = pd.subMode ?? null;
+            savedSubStackOrder = pd.subStackOrder ?? null;
+            savedDuration = pd.duration || 0;
+            viOffset = pd.subViOffset;
+            enOffset = pd.subEnOffset;
+            savedSubOffset = typeof pd.subOffset === 'number' ? pd.subOffset : 0;
+            savedSubViTrack = typeof pd.subViTrack === 'number' ? pd.subViTrack : 0;
+            savedSubEnTrack = typeof pd.subEnTrack === 'number' ? pd.subEnTrack : 0;
+            savedBilingualMeta = pd.bilingualMeta || null;
             if (pd.expiresAt && new Date() > new Date(pd.expiresAt)) {
               localStorage.removeItem(keyWithAudio);
               if (targetAudio === 'vietsub') localStorage.removeItem(keyFallback);
               savedTime = 0;
               savedWatchUrl = '';
               savedAudio = '';
+              savedSubMode = null;
+              savedSubStackOrder = null;
+              savedSubOffset = 0;
+              savedSubViTrack = 0;
+              savedSubEnTrack = 0;
+              savedBilingualMeta = null;
             }
           } catch {
             savedTime = parseFloat(saved) || 0;
@@ -174,28 +302,39 @@ export default function WatchNowMovies({ movie }: WatchNowMoviesProps) {
       }
 
       if (cancelled) return;
-      if (savedTime > 0 || savedWatchUrl) {
-        setSavedProgress({ currentTime: savedTime, watchUrl: savedWatchUrl, audio: savedAudio || targetAudio });
+      if (savedTime > 0 || savedWatchUrl || savedBilingualMeta) {
+        setSavedProgress({
+          currentTime: savedTime,
+          watchUrl: savedWatchUrl,
+          audio: savedAudio || targetAudio,
+          subMode: savedSubMode,
+          subStackOrder: savedSubStackOrder,
+          duration: savedDuration,
+          subViOffset: viOffset,
+          subEnOffset: enOffset,
+          subOffset: savedSubOffset,
+          subViTrack: savedSubViTrack,
+          subEnTrack: savedSubEnTrack,
+          bilingualMeta: savedBilingualMeta,
+        });
         if (savedWatchUrl) {
           setActiveWatchUrl(savedWatchUrl);
         } else {
           setActiveWatchUrl('');
         }
-        if (!selectedAudio && !audioFromUrl && (savedAudio === 'vietsub' || savedAudio === 'dubbed')) {
-          setSelectedAudio(savedAudio as 'vietsub' | 'dubbed');
-        }
+
       } else {
         setSavedProgress(null);
         setActiveWatchUrl('');
       }
-      setHasLoadedSavedProgress(true);
+      setLoadedProgressKey(progressKey);
     }
 
     loadProgress();
     return () => {
       cancelled = true;
     };
-  }, [movie.id, userId, selectedAudio, audioFromUrl]);
+  }, [movie.id, userId, isAuthChecked, targetAudio, progressKey]);
 
   // Auto-swap on fatal error when background search completes
   useEffect(() => {
@@ -259,8 +398,11 @@ export default function WatchNowMovies({ movie }: WatchNowMoviesProps) {
   // Đọc server từ URL khi component mount hoặc URL thay đổi
   useEffect(() => {
     const serverFromUrl = searchParams.get('server');
-    if (serverFromUrl === 'server1' || serverFromUrl === 'server2' || serverFromUrl === 'server3') {
+    if (isStandardServer(serverFromUrl)) {
       setSelectedServer(serverFromUrl);
+      hasInitialized.current = true;
+    } else if (isBilingualServer(serverFromUrl)) {
+      setSelectedServer('bilingual-1');
       hasInitialized.current = true;
     } else {
       // Nếu không có tham số server, mặc định về server1
@@ -268,6 +410,29 @@ export default function WatchNowMovies({ movie }: WatchNowMoviesProps) {
       hasInitialized.current = true;
     }
   }, [searchParams]);
+
+  // If URL requested bilingual mode but confirmed full resolve fails strict criteria, fall back to server1
+  useEffect(() => {
+    if (!isBilingualMode || !isAuthChecked || !hasLoadedSavedProgress) return;
+    if (bilingual.data?.quickChecked) return;
+    const isUnavailableOrIncomplete =
+      bilingual.status === 'empty' ||
+      (bilingual.status === 'ready' &&
+        !(
+          bilingual.data?.available &&
+          bilingual.data?.isBilingualReady &&
+          bilingual.data?.hasViSub &&
+          bilingual.data?.hasEnSub
+        ));
+    if (!isUnavailableOrIncomplete) return;
+
+    setSelectedServer('server1');
+    const params = new URLSearchParams(searchParams.toString());
+    params.set('server', 'server1');
+    const fallbackAudio = selectedAudio || (movieLinks.vietsub ? 'vietsub' : movieLinks.dubbed ? 'dubbed' : 'vietsub');
+    params.set('audio', fallbackAudio);
+    router.replace(`${window.location.pathname}?${params.toString()}`, { scroll: false });
+  }, [isBilingualMode, isAuthChecked, hasLoadedSavedProgress, bilingual.status, bilingual.data, selectedAudio, movieLinks.vietsub, movieLinks.dubbed, searchParams, router]);
 
   // Sync selectedAudio when audioFromUrl changes
   useEffect(() => {
@@ -386,6 +551,14 @@ export default function WatchNowMovies({ movie }: WatchNowMoviesProps) {
 
   const streamBtnRef = useRef<HTMLDivElement>(null);
 
+  const activeBilingualSlot = useMemo(() => {
+    if (!isBilingualMode) return null;
+    return bilingual.primarySlot || bilingual.slots.find((s) => s.available) || bilingual.slots[0] || null;
+  }, [isBilingualMode, bilingual.primarySlot, bilingual.slots]);
+
+  const preferences = useBilingualPreferences(savedProgress, hasLoadedSavedProgress);
+
+
   const handlePlayerRef = useCallback((node: HTMLVideoElement | null) => {
     videoRef.current = node;
     setAudioVideoElement(node);
@@ -408,9 +581,10 @@ export default function WatchNowMovies({ movie }: WatchNowMoviesProps) {
     }
   }, [audioSettings]);
 
-  // Khởi tạo AudioContext cho trình phát inline của server 1
+  // Khởi tạo AudioContext cho trình phát inline của server 1 hoặc chế độ song ngữ
   useEffect(() => {
-    if (selectedServer !== 'server1' || !audioVideoElement) return;
+    const canUseAudioEnhance = selectedServer === 'server1' || isBilingualMode;
+    if (!canUseAudioEnhance || !audioVideoElement) return;
     let cancelled = false;
 
     (async () => {
@@ -424,7 +598,7 @@ export default function WatchNowMovies({ movie }: WatchNowMoviesProps) {
         audioNodesRef.current = nodes;
       } catch (error) {
         if (!cancelled) {
-          console.warn('Unable to setup server 1 audio controls:', error);
+          console.warn('Unable to setup audio controls:', error);
         }
       }
     })();
@@ -436,7 +610,7 @@ export default function WatchNowMovies({ movie }: WatchNowMoviesProps) {
         audioNodesRef.current = null;
       }
     };
-  }, [audioVideoElement, selectedServer]);
+  }, [audioVideoElement, selectedServer, isBilingualMode]);
 
   // Handler cho nút Stream: Chuyển hướng trực tiếp sang Sảnh để tạo phòng
   const handleStreamClick = async () => {
@@ -476,10 +650,13 @@ export default function WatchNowMovies({ movie }: WatchNowMoviesProps) {
     router.push(`/streaming-lobby?${params.toString()}`);
   };
 
+  const shouldMountStandardCrawlers = !isBilingualMode || bilingual.status !== 'loading';
+
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-2 text-white">
 
-      {/* Hidden Server Loaders */}
+      {/* Hidden Server Loaders (deferred while bilingual lookup initializes to avoid network contention) */}
+      {shouldMountStandardCrawlers && (
       <div className="hidden">
         <WatchNowMoviesServer1
           movie={movie}
@@ -502,6 +679,7 @@ export default function WatchNowMovies({ movie }: WatchNowMoviesProps) {
           onSearchComplete={setServer3SearchCompleted}
         />
       </div>
+      )}
 
       {/* 2-Column Responsive Layout on Desktop / Stacked on Mobile */}
       <div className="grid grid-cols-1 lg:grid-cols-12 lg:gap-6 items-start">
@@ -514,6 +692,17 @@ export default function WatchNowMovies({ movie }: WatchNowMoviesProps) {
               {((selectedServer === 'server1' || selectedServer === 'server3') && effectiveAudio) && (
                 <span className="px-2 py-0.5 text-[10px] sm:text-xs font-bold rounded bg-gradient-to-r from-fuchsia-600 to-pink-600 text-white whitespace-nowrap">
                   {effectiveAudio === 'vietsub' ? t('vietsub') : t('vietnameseDubbed')}
+                </span>
+              )}
+              {isBilingualMode && (
+                <span className="px-2 py-0.5 text-[10px] sm:text-xs font-bold rounded bg-gradient-to-r from-cyan-500 to-emerald-500 text-black whitespace-nowrap">
+                  {bilingualSubMode === 'vi'
+                    ? t('bilingualSubVi')
+                    : bilingualSubMode === 'en'
+                      ? t('bilingualSubEn')
+                      : bilingualSubMode === 'off'
+                        ? t('bilingualSubOff')
+                        : t('bilingualSubBothShort')}
                 </span>
               )}
             </div>
@@ -587,6 +776,38 @@ export default function WatchNowMovies({ movie }: WatchNowMoviesProps) {
           </div>
 
           <div ref={playerWrapperRef} className="relative w-full rounded-2xl overflow-hidden bg-black/50 aspect-video shadow-2xl border border-white/10">
+            {isBilingualMode && (
+              <BilingualWatchPlayer
+                key={progressKey}
+                mediaId={movie.id}
+                type="movie"
+                title={movie.title}
+                poster={movie.poster}
+                userId={typeof userId === 'string' ? userId : undefined}
+                selectedServer={selectedServer as BilingualServerKey}
+                status={bilingual.status}
+                activeSlot={activeBilingualSlot}
+                slots={bilingual.slots}
+                hasLoadedSavedProgress={hasLoadedSavedProgress}
+                savedTime={savedProgress?.currentTime}
+                savedWatchUrl={savedProgress?.watchUrl}
+                subMode={bilingualSubMode}
+                onVideoRef={handlePlayerRef}
+                onSelectServer={(srv) => handleServerChange(srv)}
+                onSwitchToServer1={() => handleServerChange('server1')}
+                audioSettings={audioSettings}
+                onAudioSettingsChange={setAudioSettings}
+                originalLanguage={movie.originalLanguage || bilingual.data?.originalLanguage}
+                isQuickChecked={Boolean(bilingual.data?.quickChecked)}
+                canAutoFullResolve={bilingual.canAutoFullResolve}
+                onRequireFullResolve={bilingual.refetchFull}
+                preferences={preferences}
+                position={subPosition}
+                onPositionChange={handlePositionChange}
+                videoEl={audioVideoElement}
+                savedDuration={savedProgress?.duration}
+              />
+            )}
             {selectedServer === 'server1' && (
               (() => {
                 const currentAudio = selectedAudio || (audioFromUrl === 'dubbed' || audioFromUrl === 'vietsub' ? audioFromUrl : null);
@@ -676,6 +897,7 @@ export default function WatchNowMovies({ movie }: WatchNowMoviesProps) {
                     src={preparedPlaySource.src}
                     poster={movie.poster}
                     autoPlay={false}
+                    originalLanguage={movie.originalLanguage || bilingual.data?.originalLanguage}
                     movieId={movie.id}
                     server={selectedServer}
                     audio={playerAudio}
@@ -897,47 +1119,61 @@ export default function WatchNowMovies({ movie }: WatchNowMoviesProps) {
               <h3 className="text-sm sm:text-base font-black text-white">{t('serverSelection')}</h3>
             </div>
 
-            {/* Server Buttons */}
-            <div>
-              <div className="mb-2 text-xs font-bold text-white/60">
-                {t('servers')}
+            {/* Tier 1: Vietsub / Dubbed */}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className={`text-xs sm:text-sm font-black ${!isBilingualMode ? 'text-yellow-300' : 'text-white/85'}`}>
+                  {t('standardGroupTitle')}
+                </h4>
+                {!isBilingualMode && (
+                  <span className="rounded-full bg-yellow-400/15 border border-yellow-400/30 px-2 py-0.5 text-[10px] font-bold text-yellow-300">
+                    {t('bilingualSelected')}
+                  </span>
+                )}
               </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  className={`rounded-xl px-3.5 py-2 text-xs font-black transition-all ${
-                    selectedServer === 'server1'
-                      ? 'border border-yellow-400/70 bg-yellow-400/15 text-yellow-300 shadow-lg shadow-yellow-400/10'
-                      : 'bg-[#1b1e24] text-white/70 hover:bg-[#22252c] hover:text-white border border-white/10'
-                  }`}
-                  onClick={() => handleServerChange('server1')}
-                >
-                  {t('server1')}
-                </button>
 
-                <button
-                  type="button"
-                  className={`rounded-xl px-3.5 py-2 text-xs font-black transition-all ${
-                    selectedServer === 'server2'
-                      ? 'border border-yellow-400/70 bg-yellow-400/15 text-yellow-300 shadow-lg shadow-yellow-400/10'
-                      : 'bg-[#1b1e24] text-white/70 hover:bg-[#22252c] hover:text-white border border-white/10'
-                  }`}
-                  onClick={() => handleServerChange('server2')}
-                >
-                  {t('server2')}
-                </button>
+              {/* Server Buttons */}
+              <div>
+                <div className="mb-2 text-xs font-bold text-white/60">
+                  {t('servers')}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    className={`rounded-xl px-3.5 py-2 text-xs font-black transition-all ${
+                      selectedServer === 'server1'
+                        ? 'border border-yellow-400/70 bg-yellow-400/15 text-yellow-300 shadow-lg shadow-yellow-400/10'
+                        : 'bg-[#1b1e24] text-white/70 hover:bg-[#22252c] hover:text-white border border-white/10'
+                    }`}
+                    onClick={() => handleServerChange('server1')}
+                  >
+                    {t('server1')}
+                  </button>
 
-                <button
-                  type="button"
-                  className={`rounded-xl px-3.5 py-2 text-xs font-black transition-all ${
-                    selectedServer === 'server3'
-                      ? 'border border-yellow-400/70 bg-yellow-400/15 text-yellow-300 shadow-lg shadow-yellow-400/10'
-                      : 'bg-[#1b1e24] text-white/70 hover:bg-[#22252c] hover:text-white border border-white/10'
-                  }`}
-                  onClick={() => handleServerChange('server3')}
-                >
-                  {t('server3')}
-                </button>
+                  <button
+                    type="button"
+                    className={`rounded-xl px-3.5 py-2 text-xs font-black transition-all ${
+                      selectedServer === 'server2'
+                        ? 'border border-yellow-400/70 bg-yellow-400/15 text-yellow-300 shadow-lg shadow-yellow-400/10'
+                        : 'bg-[#1b1e24] text-white/70 hover:bg-[#22252c] hover:text-white border border-white/10'
+                    }`}
+                    onClick={() => handleServerChange('server2')}
+                  >
+                    {t('server2')}
+                  </button>
+
+                  <button
+                    type="button"
+                    className={`rounded-xl px-3.5 py-2 text-xs font-black transition-all ${
+                      selectedServer === 'server3'
+                        ? 'border border-yellow-400/70 bg-yellow-400/15 text-yellow-300 shadow-lg shadow-yellow-400/10'
+                        : 'bg-[#1b1e24] text-white/70 hover:bg-[#22252c] hover:text-white border border-white/10'
+                    }`}
+                    onClick={() => handleServerChange('server3')}
+                  >
+                    {t('server3')}
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -1069,6 +1305,20 @@ export default function WatchNowMovies({ movie }: WatchNowMoviesProps) {
                 </div>
               </div>
             )}
+
+            {/* Tier 2: Song ngữ Anh-Việt (Always visible) */}
+            <BilingualSidebarSection
+              onCheck={() => bilingual.refetch()}
+              isActive={isBilingualMode}
+              selectedServer={selectedServer}
+              status={bilingual.status}
+              slots={bilingual.slots}
+              hasViSub={bilingual.status === 'available' || Boolean(bilingual.data?.hasViSub)}
+              hasEnSub={bilingual.status === 'available' || Boolean(bilingual.data?.hasEnSub)}
+              subMode={bilingualSubMode}
+              onSelectServer={(srv) => handleServerChange(srv)}
+              onSelectSubMode={handleSelectBilingualSubMode}
+            />
           </div>
         </div>
       </div>

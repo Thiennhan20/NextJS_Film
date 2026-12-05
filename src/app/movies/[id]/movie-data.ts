@@ -48,6 +48,7 @@ export interface MediaDetails {
   backdrop: string
   trailer: string
   scenes: string[]
+  originalLanguage?: string
   voteAverage: number
   status: string
   adult: boolean
@@ -89,6 +90,7 @@ interface TMDBBundle {
     name?: string
     original_title?: string
     original_name?: string
+    original_language?: string
     runtime?: number
     episode_run_time?: number[]
     release_date?: string
@@ -146,6 +148,7 @@ function mapBundle(bundle: TMDBBundle, type: MediaType): MediaDetails | null {
     type,
     title,
     originalTitle,
+    originalLanguage: data.original_language || '',
     duration: runtime
       ? type === 'movie'
         ? `${Math.floor(runtime / 60)}h ${runtime % 60}m`

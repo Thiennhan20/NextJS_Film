@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useRef, useState, forwardRef, type Dispatch, type SetStateAction } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, forwardRef, type Dispatch, type SetStateAction } from "react";
 import { useRouter } from 'next/navigation';
 import Hls, { Level } from "hls.js";
 import { PlayIcon, PauseIcon, ArrowsPointingOutIcon } from "@heroicons/react/24/solid";
@@ -11,9 +11,42 @@ import { useRecentlyWatchedStore } from '@/store/useRecentlyWatchedStore';
 import useAuthStore from '@/store/useAuthStore';
 import { useTranslations } from 'next-intl';
 import type { AudioSettings } from '@/lib/audioUtils';
+import type { BilingualSubtitleSettings, BilingualSubDisplayMode, SavedBilingualMeta } from '@/lib/bilingual';
 
 // ─── Types ────────────────────────────────────────────────────────
 type AvailableSpeed = 0.5 | 0.75 | 1 | 1.25 | 1.5 | 1.75 | 2;
+
+type HlsWithAudioOption = Hls & {
+  setAudioOption?: (opt: { lang?: string; name?: string }) => void;
+};
+
+interface NativeAudioTrack {
+  enabled: boolean;
+  label?: string;
+  language?: string;
+}
+
+type VideoWithNativeAudioTracks = HTMLVideoElement & {
+  audioTracks?: ArrayLike<NativeAudioTrack>;
+};
+
+function applyHlsAudioOption(hlsInstance: Hls | null, opt: { lang?: string; name?: string }): void {
+  const hlsTyped = hlsInstance as HlsWithAudioOption | null;
+  if (hlsTyped && typeof hlsTyped.setAudioOption === 'function') {
+    hlsTyped.setAudioOption({
+      lang: opt.lang,
+      name: opt.name,
+    });
+  }
+}
+
+export interface ExternalSubtitleTrack {
+  id?: string;
+  url: string;
+  proxiedUrl?: string;
+  lang: string;
+  label?: string;
+}
 
 export interface EnhancedMoviePlayerProps {
   src: string;
@@ -53,6 +86,7 @@ export interface EnhancedMoviePlayerProps {
   /** When true, fetches and removes ad segments from the HLS playlist in the browser. */
   cleanHlsInBrowser?: boolean;
   latestWatchUrl?: string;
+  savedDuration?: number;
   savedTime?: number;
   savedWatchUrl?: string;
   onUpdateSource?: (newUrl: string) => void;
@@ -66,6 +100,28 @@ export interface EnhancedMoviePlayerProps {
   onTogglePlaylist?: () => void;
   /** When true, indicates that the playlist panel is currently visible */
   showPlaylist?: boolean;
+  /** Optional external WebVTT subtitle tracks (e.g. VSMOV / K20 soft-sub streams) */
+  externalSubtitles?: ExternalSubtitleTrack[];
+  /** Optional custom subtitle DOM overlay rendered inside the player fullscreen wrapper */
+  subtitleOverlay?: React.ReactNode;
+  /** Suppress embedded HLS WebVTT captions when custom subtitle overlay is managing captions */
+  disableNativeSubtitles?: boolean;
+  /** Opt-in resolution picker inside PlayerSettings when multiple visually distinct qualities exist */
+  enableQualityMenu?: boolean;
+  /** External per-quality stream labels for providers serving separate URLs per resolution */
+  externalQualityOptions?: Array<{ index: number; label: string }>;
+  /** Selected index inside externalQualityOptions */
+  activeExternalQualityIndex?: number;
+  /** Callback when user chooses an option from externalQualityOptions */
+  onExternalQualityChange?: (index: number) => void;
+  /** Optional Bilingual subtitle customization settings surfaced in Settings -> Subtitles */
+  bilingualSubtitleSettings?: BilingualSubtitleSettings;
+  /** Current bilingual subtitle display mode ('both' | 'vi' | 'en' | 'off') */
+  subMode?: BilingualSubDisplayMode;
+  /** Compact bilingual stream + subtitle snapshot persisted alongside progress for instant quick-check on resume */
+  bilingualMeta?: SavedBilingualMeta | null;
+  /** Original movie/show language (e.g. 'ja', 'ko', 'zh', 'en') for auto-selecting native audio track */
+  originalLanguage?: string;
 }
 
 // ─── Constants ────────────────────────────────────────────────────
@@ -78,8 +134,9 @@ const HLS_CONFIG = {
   backBufferLength: 30,               // 30s back buffer — backward seeks within 30s use cache instead of re-downloading from CDN
   startLevel: -1,
   abrEwmaDefaultEstimate: 1000000,
-  abrBandWidthFactor: 0.95,           // Keep aggressive — strong networks get full quality
-  abrBandWidthUpFactor: 0.9,          // Keep — reactive drop (below) handles weak networks
+  abrBandWidthFactor: 0.8,           // Leave 20% headroom to avoid stalling on slight throughput dips
+  abrBandWidthUpFactor: 0.7,         // Step up conservatively through proxy to avoid 4K oscillation
+  capLevelToPlayerSize: false,       // Handled via computeSizeAwareAutoCap so >=720p floor & codec caps remain intact
   fragLoadingTimeOut: 35000,          // 35s (was 15s) — allow heavy 3.7MB segments to finish downloading on slow networks without infinite abort/retry loops
   fragLoadingMaxRetry: 6,             // 6 retries — more chances for weak networks
   fragLoadingRetryDelay: 1500,        // 1.5s between retries — give network time
@@ -97,7 +154,7 @@ const HLS_CONFIG = {
 };
 
 const RESUME_SKIP_DELAY_MS = 5000;
-const RESUME_STUCK_NOTICE_DELAY_MS = 45000;         // 45s (was 25s) — only show if stuck loading for a long time
+const RESUME_STUCK_NOTICE_DELAY_MS = 25000;         // Show stuck notice if resume fails to progress after 25s
 const RESUME_HARD_TIMEOUT_MS = 15000;
 const RESUME_PLAY_RETRY_INTERVAL_MS = 1000;
 const RESUME_HLS_RELOAD_INTERVAL_MS = 2500;
@@ -111,7 +168,7 @@ const STALL_THRESHOLD = 3;                   // Stalls in window before quality 
 const QUALITY_RECOVERY_MS = 120_000;         // 2 min smooth → restore auto quality
 const FATAL_NETWORK_MAX_RETRIES = 5;         // Max fatal network error retries
 const FATAL_NETWORK_BASE_DELAY_MS = 1000;    // Base delay for exponential backoff
-const ADAPTIVE_PREFETCH_BW_THRESHOLD = 3_000_000; // 3 Mbps — above this, prefetch next segment in parallel; below, sequential loading
+const ADAPTIVE_PREFETCH_BW_THRESHOLD = 12_000_000; // 12 Mbps — only prefetch direct CDN streams above 12 Mbps; avoid parallel proxy contention
 const PLAYER_ANTI_COPY_STYLE: React.CSSProperties & {
   WebkitTouchCallout?: string;
   WebkitTapHighlightColor?: string;
@@ -139,6 +196,112 @@ function getVideo(ref: React.ForwardedRef<HTMLVideoElement>, innerRef: React.Ref
     ? (ref as React.MutableRefObject<HTMLVideoElement | null>).current
     : innerRef.current) as HTMLVideoElement | null;
 }
+
+const noopSubscribe = () => () => {};
+
+const PlayerTimeDisplay = React.memo(function PlayerTimeDisplay({
+  subscribeTime,
+  getTimeSnapshot,
+  active,
+  duration,
+}: {
+  subscribeTime: (listener: () => void) => () => void;
+  getTimeSnapshot: () => number;
+  active: boolean;
+  duration: number;
+}) {
+  const time = useSyncExternalStore(active ? subscribeTime : noopSubscribe, getTimeSnapshot, getTimeSnapshot);
+  return (
+    <span className="text-[10px] sm:text-xs text-gray-200 tabular-nums" aria-live="polite">
+      {formatTime(duration > 0 ? Math.min(time, duration) : time)} / {formatTime(duration)}
+    </span>
+  );
+});
+
+const PlayerProgressBar = React.memo(function PlayerProgressBar({
+  subscribeTime,
+  getTimeSnapshot,
+  active,
+  duration,
+  viewerMode,
+  onSeekTo,
+  onBeginSeek,
+  onUpdateSeekPreview,
+  onFinishSeek,
+}: {
+  subscribeTime: (listener: () => void) => () => void;
+  getTimeSnapshot: () => number;
+  active: boolean;
+  duration: number;
+  viewerMode: boolean;
+  onSeekTo: (pct: number) => void;
+  onBeginSeek: () => void;
+  onUpdateSeekPreview: (time: number, force?: boolean) => void;
+  onFinishSeek: () => void;
+}) {
+  const time = useSyncExternalStore(active ? subscribeTime : noopSubscribe, getTimeSnapshot, getTimeSnapshot);
+  const progressPct = duration > 0 ? `${(Math.min(time, duration) / duration) * 100}%` : '0%';
+  return (
+    <div
+      className={`relative w-full h-5 flex items-center group ${viewerMode ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'}`}
+      role="slider"
+      aria-valuenow={Math.floor(time)}
+      aria-valuemin={0}
+      aria-valuemax={Math.floor(duration)}
+      aria-label="Video progress"
+      onClick={(e) => {
+        e.stopPropagation();
+        if (viewerMode || !duration || !isFinite(duration)) return;
+        const rect = e.currentTarget.getBoundingClientRect();
+        onSeekTo((e.clientX - rect.left) / rect.width);
+      }}
+      onMouseDown={(e) => {
+        e.stopPropagation();
+        if (viewerMode || !duration || !isFinite(duration)) return;
+        const bar = e.currentTarget;
+        onBeginSeek();
+        const onMove = (ev: MouseEvent) => {
+          const rect = bar.getBoundingClientRect();
+          const x = Math.max(0, Math.min(ev.clientX - rect.left, rect.width));
+          const pct = x / rect.width;
+          onUpdateSeekPreview(pct * duration);
+        };
+        const onUp = () => {
+          onFinishSeek();
+          document.removeEventListener('mousemove', onMove);
+          document.removeEventListener('mouseup', onUp);
+        };
+        document.addEventListener('mousemove', onMove);
+        document.addEventListener('mouseup', onUp);
+      }}
+      onTouchStart={(e) => {
+        e.stopPropagation();
+        if (viewerMode || !duration || !isFinite(duration)) return;
+        const bar = e.currentTarget;
+        onBeginSeek();
+        const onTouchMove = (ev: TouchEvent) => {
+          ev.preventDefault(); // Prevent page scroll while seeking
+          const touch = ev.touches[0];
+          const rect = bar.getBoundingClientRect();
+          const x = Math.max(0, Math.min(touch.clientX - rect.left, rect.width));
+          const pct = x / rect.width;
+          onUpdateSeekPreview(pct * duration);
+        };
+        const onTouchEnd = () => {
+          onFinishSeek();
+          document.removeEventListener('touchmove', onTouchMove);
+          document.removeEventListener('touchend', onTouchEnd);
+        };
+        document.addEventListener('touchmove', onTouchMove, { passive: false });
+        document.addEventListener('touchend', onTouchEnd);
+      }}
+    >
+      <div className="absolute left-0 right-0 h-1 group-hover:h-1.5 rounded-full bg-white/20 transition-[height]" />
+      <div className="absolute left-0 h-1 group-hover:h-1.5 rounded-full bg-red-500 transition-[height]" style={{ width: progressPct }} />
+      <div className="absolute w-3 h-3 sm:w-3.5 sm:h-3.5 rounded-full bg-red-500 shadow-lg opacity-0 group-hover:opacity-100 transition-opacity -translate-x-1/2" style={{ left: progressPct }} />
+    </div>
+  );
+});
 
 function safeDecodeUrl(value: string): string {
   try {
@@ -188,9 +351,47 @@ function normalizePlaybackUrl(value?: string): string {
   return current;
 }
 
+const VOLATILE_AUTH_QUERY_PARAMS = new Set([
+  'expires',
+  'expiry',
+  'exp',
+  'signature',
+  'sig',
+  'token',
+  'nonce',
+  'hdnts',
+  'md5',
+  't',
+  'ts',
+  'hash',
+  'headers',
+  'ref',
+  'referer',
+  'origin',
+  'autoplay',
+]);
+
+function normalizeCanonicalCompareUrl(value?: string): string {
+  const normalized = normalizePlaybackUrl(value);
+  if (!normalized) return '';
+  try {
+    const url = new URL(normalized);
+    const kept = Array.from(url.searchParams.entries()).filter(
+      ([k]) => !VOLATILE_AUTH_QUERY_PARAMS.has(k.toLowerCase())
+    );
+    url.search = '';
+    for (const [k, v] of kept) {
+      url.searchParams.append(k, v);
+    }
+    return url.toString();
+  } catch {
+    return normalized;
+  }
+}
+
 function arePlaybackUrlsEqual(left?: string, right?: string): boolean {
-  const normalizedLeft = normalizePlaybackUrl(left);
-  const normalizedRight = normalizePlaybackUrl(right);
+  const normalizedLeft = normalizeCanonicalCompareUrl(left);
+  const normalizedRight = normalizeCanonicalCompareUrl(right);
   return !!normalizedLeft && !!normalizedRight && normalizedLeft === normalizedRight;
 }
 
@@ -208,12 +409,276 @@ function parseQualities(levels: Level[]): Array<{ index: number; label: string }
   return [{ index: -1, label: "Auto" }, ...q];
 }
 
+function isHlsLevelCodecSupported(lvl: Level): boolean {
+  const codec = String(lvl.videoCodec || '').trim();
+  if (!codec || typeof MediaSource === 'undefined' || typeof MediaSource.isTypeSupported !== 'function') {
+    return true;
+  }
+  try {
+    return MediaSource.isTypeSupported(`video/mp4; codecs="${codec}"`);
+  } catch {
+    return true;
+  }
+}
+
+function getLevelVideoCodecFamily(lvl: Level): string {
+  const codec = String(lvl.videoCodec || '').trim().toLowerCase();
+  if (!codec) return 'avc';
+  if (codec.startsWith('avc')) return 'avc';
+  if (codec.startsWith('hvc') || codec.startsWith('hev')) return 'hevc';
+  if (codec.startsWith('vp09') || codec.startsWith('vp9')) return 'vp9';
+  if (codec.startsWith('av01')) return 'av01';
+  return codec.split('.')[0] || 'unknown';
+}
+
+function getLevelCodecSignature(lvl: Level): string {
+  return `${lvl.height || 0}|${getLevelVideoCodecFamily(lvl)}`;
+}
+
+async function verifyLevelMediaCapabilities(lvl: Level): Promise<boolean> {
+  if (!isHlsLevelCodecSupported(lvl)) return false;
+  const codec = String(lvl.videoCodec || '').trim();
+  if (
+    !codec ||
+    typeof navigator === 'undefined' ||
+    !navigator.mediaCapabilities ||
+    typeof navigator.mediaCapabilities.decodingInfo !== 'function'
+  ) {
+    return true;
+  }
+
+  const attrs = ((lvl.attrs as unknown) as Record<string, string> | undefined) || {};
+  const isHdrPq = String(attrs['VIDEO-RANGE'] || '').toUpperCase() === 'PQ';
+  const rawFps = Number(attrs['FRAME-RATE'] || 24);
+  const framerate = Number.isFinite(rawFps) && rawFps > 0 ? rawFps : 24;
+  const baseVideo: NonNullable<MediaDecodingConfiguration['video']> = {
+    contentType: `video/mp4; codecs="${codec}"`,
+    width: lvl.width || 1920,
+    height: lvl.height || 1080,
+    bitrate: lvl.bitrate || 8_000_000,
+    framerate,
+  };
+
+  try {
+    const info = await navigator.mediaCapabilities.decodingInfo({
+      type: 'media-source',
+      video: isHdrPq ? { ...baseVideo, transferFunction: 'pq', colorGamut: 'rec2020' } : baseVideo,
+    });
+    return Boolean(info?.supported);
+  } catch {
+    try {
+      const fallbackInfo = await navigator.mediaCapabilities.decodingInfo({
+        type: 'media-source',
+        video: baseVideo,
+      });
+      return Boolean(fallbackInfo?.supported);
+    } catch {
+      return isHlsLevelCodecSupported(lvl);
+    }
+  }
+}
+
+interface HlsQualitySelectionPlan {
+  menuQualities: Array<{ index: number; label: string }>;
+  minLevelIndex: number;
+  minBitrate: number;
+  lockedSingleLevelIndex: number | null;
+  autoCapLevelIndex: number | null;
+  levelFamilies: Record<number, string>;
+  levelSignatures: Record<number, string>;
+  belowMinHd?: boolean;
+}
+
+function analyzePreferredHlsLevels(
+  levels: Level[],
+  rejectedSignatures?: Set<string>
+): HlsQualitySelectionPlan {
+  const supported = levels
+    .map((lvl, idx) => {
+      const family = getLevelVideoCodecFamily(lvl);
+      const signature = getLevelCodecSignature(lvl);
+      return {
+        index: idx,
+        height: lvl.height || 0,
+        bitrate: lvl.bitrate || 0,
+        family,
+        signature,
+        label: lvl.height ? `${lvl.height}p` : '',
+        supported: isHlsLevelCodecSupported(lvl) && !rejectedSignatures?.has(signature),
+      };
+    })
+    .filter((v) => v.supported && v.height > 0 && Boolean(v.label))
+    .sort((a, b) => b.height - a.height || b.bitrate - a.bitrate);
+
+  if (!supported.length) {
+    return {
+      menuQualities: [],
+      minLevelIndex: 0,
+      minBitrate: 0,
+      lockedSingleLevelIndex: null,
+      autoCapLevelIndex: null,
+      levelFamilies: {},
+      levelSignatures: {},
+    };
+  }
+
+  // Strictly drop all < 720p levels (360p/480p/540p); preserve all >= 720p tiers (4K/1080p/720p).
+  const highTierOnly = supported.filter((v) => v.height >= 720);
+  if (!highTierOnly.length) {
+    return {
+      menuQualities: [],
+      minLevelIndex: 0,
+      minBitrate: 0,
+      lockedSingleLevelIndex: null,
+      autoCapLevelIndex: null,
+      levelFamilies: {},
+      levelSignatures: {},
+      belowMinHd: true,
+    };
+  }
+
+  const kept: typeof highTierOnly = [];
+  for (const item of highTierOnly) {
+    if (kept.every((k) => Math.abs(k.height - item.height) >= 120)) {
+      kept.push(item);
+    }
+  }
+
+  const levelFamilies: Record<number, string> = {};
+  const levelSignatures: Record<number, string> = {};
+  for (const item of kept) {
+    levelFamilies[item.index] = item.family;
+    levelSignatures[item.index] = item.signature;
+  }
+
+  const avcLevels = kept.filter((v) => v.family === 'avc');
+  const autoCandidates = avcLevels.length > 0 ? avcLevels : kept;
+  const lowestAuto = autoCandidates[autoCandidates.length - 1] || kept[kept.length - 1];
+  const highestAuto = autoCandidates[0] || kept[0];
+  const minLevelIndex = lowestAuto ? lowestAuto.index : 0;
+  const minBitrate = lowestAuto ? lowestAuto.bitrate : 0;
+
+  // Cap ABR within the primary codec family so Auto mode never hot-switches codecs (e.g. avc1 -> hvc1) mid-stream.
+  const hasMixedCodecs = kept.some((v) => v.family !== lowestAuto.family);
+  const autoCapLevelIndex = hasMixedCodecs && highestAuto ? highestAuto.index : null;
+
+  if (kept.length < 2 || (kept[0].height - kept[kept.length - 1].height) < 240) {
+    return {
+      menuQualities: [],
+      minLevelIndex,
+      minBitrate,
+      lockedSingleLevelIndex: kept[0]?.index ?? minLevelIndex,
+      autoCapLevelIndex,
+      levelFamilies,
+      levelSignatures,
+    };
+  }
+
+  return {
+    menuQualities: [{ index: -1, label: "Auto" }, ...kept.map(({ index, label }) => ({ index, label }))],
+    minLevelIndex,
+    minBitrate,
+    lockedSingleLevelIndex: null,
+    autoCapLevelIndex,
+    levelFamilies,
+    levelSignatures,
+  };
+}
+
+function computeSizeAwareAutoCap(
+  levels: Level[],
+  containerEl: HTMLElement | null,
+  minSafeLevel: number,
+  codecCapLevel: number | null
+): number {
+  if (!levels.length) return codecCapLevel ?? -1;
+  const upperBound =
+    codecCapLevel !== null
+      ? Math.max(0, Math.min(codecCapLevel, levels.length - 1))
+      : levels.length - 1;
+  const safeMin = Math.max(0, Math.min(minSafeLevel, upperBound));
+
+  const rect = containerEl?.getBoundingClientRect();
+  if (!rect || rect.width <= 0 || rect.height <= 0) {
+    return codecCapLevel !== null ? upperBound : -1;
+  }
+
+  const dpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+  const maxPixelWidth = rect.width * dpr;
+  const maxPixelHeight = rect.height * dpr;
+
+  let chosen = -1;
+  for (let i = safeMin; i <= upperBound; i += 1) {
+    const lvl = levels[i];
+    const lvlH = lvl?.height || 0;
+    const lvlW = lvl?.width || Math.round((lvlH * 16) / 9);
+    if (lvlH > 0 && lvlW >= maxPixelWidth && lvlH >= maxPixelHeight) {
+      chosen = i;
+      break;
+    }
+  }
+
+  if (chosen < 0) {
+    chosen = upperBound;
+  }
+
+  return Math.max(safeMin, Math.min(chosen, upperBound));
+}
+
 // ─── Component ────────────────────────────────────────────────────
 const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProps>(
-  ({ src, poster, autoPlay = false, onError, movieId, server, audio, title, season, episode, isTVShow = false, userId, viewerMode = false, onToggleChat, isStreamingRoom = false, fullscreenTarget, hostHasPlayed = false, chatUnreadCount = 0, waitingForHost = false, waitReason, onVideoEnded, endOverlay, watchUrl, cleanHlsInBrowser = false, latestWatchUrl, savedTime, savedWatchUrl, onUpdateSource, onSkipUpdateSource, hasLoadedSavedProgress, audioSettings, onAudioSettingsChange, onTogglePlaylist, showPlaylist = false }, ref) => {
+  ({ src, poster, autoPlay = false, onError, movieId, server, audio, title, season, episode, isTVShow = false, userId, viewerMode = false, onToggleChat, isStreamingRoom = false, fullscreenTarget, hostHasPlayed = false, chatUnreadCount = 0, waitingForHost = false, waitReason, onVideoEnded, endOverlay, watchUrl, cleanHlsInBrowser = false, latestWatchUrl, savedDuration, savedTime, savedWatchUrl, onUpdateSource, onSkipUpdateSource, hasLoadedSavedProgress, audioSettings, onAudioSettingsChange, onTogglePlaylist, showPlaylist = false, externalSubtitles, subtitleOverlay, disableNativeSubtitles = false, enableQualityMenu = false, externalQualityOptions, activeExternalQualityIndex, onExternalQualityChange, bilingualSubtitleSettings, subMode, bilingualMeta, originalLanguage }, ref) => {
     const innerRef = useRef<HTMLVideoElement>(null);
     const hlsRef = useRef<Hls | null>(null);
     const innerContainerRef = useRef<HTMLDivElement>(null);
+    const onErrorRef = useRef(onError);
+    onErrorRef.current = onError;
+    const hasExternalSubtitlesRef = useRef(Boolean((externalSubtitles && externalSubtitles.length > 0) || disableNativeSubtitles));
+    hasExternalSubtitlesRef.current = Boolean((externalSubtitles && externalSubtitles.length > 0) || disableNativeSubtitles);
+    const enableQualityMenuRef = useRef(Boolean(enableQualityMenu));
+    enableQualityMenuRef.current = Boolean(enableQualityMenu);
+    const minQualityLevelRef = useRef<number>(0);
+    const lockedSingleLevelRef = useRef<number | null>(null);
+    const [qualityReloadNonce, setQualityReloadNonce] = useState(0);
+    const prevStreamSrcRef = useRef<string>(src);
+    const requestedQualityOnReloadRef = useRef<number | null>(null);
+    const qualitySwitchResumeRef = useRef<{ time: number; wasPlaying: boolean } | null>(null);
+    const rejectedCodecSignaturesRef = useRef<Set<string>>(new Set());
+    const activeLevelFamiliesRef = useRef<Record<number, string>>({});
+    const activeLevelSignaturesRef = useRef<Record<number, string>>({});
+    const activeQualityFamilyRef = useRef<string>('');
+    const activeAutoCapLevelRef = useRef<number | null>(null);
+
+    // Track bilingual subtitle state for progress saving
+    const subSettingsRef = useRef<{
+      subMode?: string | null;
+      subStackOrder?: string | null;
+      subOffset?: number;
+      subViOffset?: number;
+      subEnOffset?: number;
+      subViTrack?: number;
+      subEnTrack?: number;
+    }>({});
+
+    const bilingualMetaRef = useRef<SavedBilingualMeta | null | undefined>(bilingualMeta);
+    bilingualMetaRef.current = bilingualMeta;
+
+    useEffect(() => {
+      if (audio === 'bilingual') {
+        subSettingsRef.current = {
+          subMode: subMode || (bilingualSubtitleSettings?.visible ? 'both' : null),
+          subStackOrder: bilingualSubtitleSettings?.stackOrder || null,
+          subViOffset: bilingualSubtitleSettings?.viOffsetSec,
+          subEnOffset: bilingualSubtitleSettings?.enOffsetSec,
+          subOffset: bilingualSubtitleSettings?.displayedOffsetSec ?? 0,
+          subViTrack: bilingualSubtitleSettings?.activeViIdx ?? 0,
+          subEnTrack: bilingualSubtitleSettings?.activeEnIdx ?? 0,
+        };
+      } else {
+        subSettingsRef.current = {};
+      }
+    }, [audio, subMode, bilingualSubtitleSettings]);
+    const applyExternalSubtitleModesRef = useRef<(() => void) | null>(null);
     const t = useTranslations('Watch');
     const router = useRouter();
 
@@ -225,12 +690,153 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
     // ─── State ──────────────────────────────────────────────
     const [isPlaying, setIsPlaying] = useState(false);
     const [duration, setDuration] = useState(0);
-    const [currentTime, setCurrentTime] = useState(0);
+    const currentTimeValueRef = useRef(0);
+    const currentTimeListenersRef = useRef(new Set<() => void>());
+    const emitCurrentTime = useCallback((nextTime: number) => {
+      const normalized = Number.isFinite(nextTime) ? Math.max(0, nextTime) : 0;
+      if (Math.abs(currentTimeValueRef.current - normalized) < 0.001) return;
+      currentTimeValueRef.current = normalized;
+      currentTimeListenersRef.current.forEach((listener) => listener());
+    }, []);
+    const subscribeCurrentTime = useCallback((listener: () => void) => {
+      currentTimeListenersRef.current.add(listener);
+      return () => {
+        currentTimeListenersRef.current.delete(listener);
+      };
+    }, []);
+    const getCurrentTimeSnapshot = useCallback(() => currentTimeValueRef.current, []);
+    const setVideoElementRef = useCallback((node: HTMLVideoElement | null) => {
+      (innerRef as React.MutableRefObject<HTMLVideoElement | null>).current = node;
+      if (typeof ref === "function") ref(node);
+      else if (ref && typeof ref === "object") (ref as React.MutableRefObject<HTMLVideoElement | null>).current = node;
+    }, [ref]);
     const [isEnded, setIsEnded] = useState(false);
     const [speed, setSpeed] = useState<AvailableSpeed>(1);
     const [qualities, setQualities] = useState<Array<{ index: number; label: string }>>([]);
     const [currentQuality, setCurrentQuality] = useState(-1);
     const [showSettings, setShowSettings] = useState(false);
+    const [resolvedSubtitles, setResolvedSubtitles] = useState<Array<{ id: string; lang: string; label: string; blobUrl: string }>>([]);
+    const [hlsSubTracks, setHlsSubTracks] = useState<Array<{ id: number; lang: string; label: string }>>([]);
+    const [hlsAudioTracks, setHlsAudioTracks] = useState<Array<{ id: number; name: string; lang: string }>>([]);
+    const [currentAudioTrack, setCurrentAudioTrack] = useState<number>(-1);
+    const userSelectedAudioTrackRef = useRef(false);
+    const audioAutoAssertCountRef = useRef(0);
+    const origLangRef = useRef(originalLanguage);
+    origLangRef.current = originalLanguage;
+    const syncAudioTracksRef = useRef<((hlsInstance: Hls | null) => void) | null>(null);
+    const lastStreamSrcForAudioRef = useRef<string>(src);
+    if (lastStreamSrcForAudioRef.current !== src) {
+      lastStreamSrcForAudioRef.current = src;
+      userSelectedAudioTrackRef.current = false;
+      audioAutoAssertCountRef.current = 0;
+    }
+
+    // Keep origLangRef updated and re-sync audio if originalLanguage arrives asynchronously
+    useEffect(() => {
+      origLangRef.current = originalLanguage;
+      if (hlsRef.current && !userSelectedAudioTrackRef.current && originalLanguage) {
+        syncAudioTracksRef.current?.(hlsRef.current);
+      }
+    }, [originalLanguage]);
+
+    const matchAudioTrack = useCallback((tracks: Array<{ id: number; name: string; lang: string }>, origLang?: string): number => {
+      if (!tracks || tracks.length === 0 || !origLang) return -1;
+
+      const LANG_ALIASES: Record<string, string[]> = {
+        ja: ['ja', 'jp', 'jpn'],
+        ko: ['ko', 'kr', 'kor'],
+        zh: ['zh', 'cn', 'chi', 'zho', 'cmn', 'yue'],
+        en: ['en', 'eng'],
+        vi: ['vi', 'vn', 'vie'],
+        fr: ['fr', 'fra', 'fre'],
+        es: ['es', 'spa'],
+        de: ['de', 'deu', 'ger'],
+        ru: ['ru', 'rus'],
+        th: ['th', 'tha'],
+        te: ['te', 'tel'],
+        hi: ['hi', 'hin'],
+        it: ['it', 'ita'],
+        pt: ['pt', 'por'],
+        id: ['id', 'ind'],
+        ar: ['ar', 'ara'],
+        tr: ['tr', 'tur'],
+        sv: ['sv', 'swe'],
+        da: ['da', 'dan'],
+        no: ['no', 'nor', 'nb', 'nn'],
+        pl: ['pl', 'pol'],
+        nl: ['nl', 'nld', 'dut'],
+      };
+
+      const rawTarget = origLang.toLowerCase().trim().split(/[-_]/)[0];
+      const canonicalTarget = Object.entries(LANG_ALIASES).find(([, codes]) => codes.includes(rawTarget))?.[0] || rawTarget;
+      const targetCodes = LANG_ALIASES[canonicalTarget] || [canonicalTarget];
+
+      const isCommentary = (name: string) => /commentary|bình luận|director|audio description/i.test(name);
+
+      const matchesLang = (l: string) => {
+        if (!l) return false;
+        const base = l.toLowerCase().trim().split(/[-_]/)[0];
+        if (!base) return false;
+        return base === canonicalTarget || targetCodes.includes(base);
+      };
+
+      // 1. Direct lang code match: prefer non-commentary track first
+      const exactNonComm = tracks.findIndex((tr) => matchesLang(tr.lang || '') && !isCommentary(tr.name || ''));
+      if (exactNonComm >= 0) return exactNonComm;
+
+      const exactLangIdx = tracks.findIndex((tr) => matchesLang(tr.lang || ''));
+      if (exactLangIdx >= 0) return exactLangIdx;
+
+      // 2. Name-based keyword match: prefer non-commentary track first
+      const langKeywords: Record<string, string[]> = {
+        ja: ['japan', 'nhật', 'jpn'],
+        ko: ['korea', 'hàn', 'kor'],
+        zh: ['chin', 'trung', 'mandarin', 'cantonese'],
+        en: ['eng', 'anh'],
+        vi: ['vietnam', 'tiếng việt', 'vie'],
+        fr: ['french', 'pháp', 'fra'],
+        es: ['spanish', 'tây ban nha', 'esp'],
+        de: ['german', 'đức', 'ger', 'deu'],
+        ru: ['russian', 'nga', 'rus'],
+        th: ['thai', 'thái'],
+        hi: ['hindi', 'tamil', 'telugu', 'ấn'],
+        it: ['italian', 'ita'],
+        pt: ['portugu', 'por'],
+      };
+      const keywords = langKeywords[canonicalTarget] || [canonicalTarget];
+
+      const nameNonComm = tracks.findIndex((tr) => {
+        const name = (tr.name || '').toLowerCase();
+        return keywords.some((kw) => name.includes(kw)) && !isCommentary(name);
+      });
+      if (nameNonComm >= 0) return nameNonComm;
+
+      const nameMatchIdx = tracks.findIndex((tr) => {
+        const name = (tr.name || '').toLowerCase();
+        return keywords.some((kw) => name.includes(kw));
+      });
+      if (nameMatchIdx >= 0) return nameMatchIdx;
+
+      return -1;
+    }, []);
+
+    const handleAudioTrackChange = useCallback((trackId: number) => {
+      if (!hlsRef.current || !hlsRef.current.audioTracks) return;
+      userSelectedAudioTrackRef.current = true;
+      const tracks = hlsRef.current.audioTracks;
+      if (trackId >= 0 && trackId < tracks.length) {
+        const picked = tracks[trackId];
+        applyHlsAudioOption(hlsRef.current, {
+          lang: picked.lang,
+          name: picked.name,
+        });
+      }
+      hlsRef.current.audioTrack = trackId;
+      setCurrentAudioTrack(trackId);
+    }, []);
+
+    const [activeSubIndex, setActiveSubIndex] = useState<number>(0);
+    const [showSubMenu, setShowSubMenu] = useState(false);
     const [isBuffering, setIsBuffering] = useState(false);
     const [isSeeking, setIsSeeking] = useState(false);
     const userSeekingRef = useRef(false);
@@ -323,19 +929,27 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         saveUrlRef.current = normalizedNextWatchUrl;
       }
 
+      const subData = audio === 'bilingual' ? subSettingsRef.current : {};
+      const bilingualPayload = audio === 'bilingual' && bilingualMetaRef.current
+        ? { bilingualMeta: bilingualMetaRef.current }
+        : {};
+
       if (userId) {
         useRecentlyWatchedStore.getState().upsertItem({
           id: String(movieId), server: server || '', audio: audio || '',
           currentTime: 0, duration: 0,
           title: title || '', poster: poster || '',
           isTVShow: !!isTVShow, season, episode,
+          ...subData,
         });
         api.post('/recently-watched', {
           contentId: String(movieId), isTVShow: !!isTVShow,
           season: isTVShow ? season : null, episode: isTVShow ? episode : null,
           server, audio, currentTime: 0, duration: 0,
           title: title || '', poster: poster || '',
-          watchUrl: watchUrlToSave
+          watchUrl: watchUrlToSave,
+          ...subData,
+          ...bilingualPayload,
         }).catch(() => {});
       } else {
         const targetAudio = audio || 'vietsub';
@@ -348,7 +962,9 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
           watchUrl: watchUrlToSave,
           lastWatched: new Date().toISOString(),
           expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
-          ...(isTVShow && season && episode ? { season, episode } : {})
+          ...(isTVShow && season && episode ? { season, episode } : {}),
+          ...subData,
+          ...bilingualPayload,
         }));
       }
     }, [movieId, server, audio, title, poster, season, episode, isTVShow, userId]);
@@ -357,7 +973,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       timeOffsetRef.current = 0;
       pendingSeekRef.current = 0;
       startHlsLoadAt(0);
-      setCurrentTime(0);
+      emitCurrentTime(0);
       setIsEnded(false);
 
       video.play().catch(() => {});
@@ -372,11 +988,12 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
           video.play().catch(() => {});
         }
       }, 500);
-    }, [startHlsLoadAt]);
+    }, [startHlsLoadAt, emitCurrentTime]);
 
     const [playerWidth, setPlayerWidth] = useState<number>(0);
+    const [playerHeight, setPlayerHeight] = useState<number>(0);
 
-    // Track player container width for responsive settings collapsing
+    // Track player container width & height for responsive settings collapsing
     useEffect(() => {
       const container = innerContainerRef.current;
       if (!container) return;
@@ -384,6 +1001,21 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       const observer = new ResizeObserver((entries) => {
         for (const entry of entries) {
           setPlayerWidth(entry.contentRect.width);
+          setPlayerHeight(entry.contentRect.height);
+        }
+        const activeHls = hlsRef.current;
+        if (
+          activeHls &&
+          activeHls.levels?.length > 1 &&
+          activeHls.currentLevel === -1 &&
+          lockedSingleLevelRef.current === null
+        ) {
+          const minSafe = enableQualityMenuRef.current ? minQualityLevelRef.current : 0;
+          const codecCap = enableQualityMenuRef.current ? activeAutoCapLevelRef.current : null;
+          const nextCap = computeSizeAwareAutoCap(activeHls.levels, container, minSafe, codecCap);
+          if (activeHls.autoLevelCapping !== nextCap) {
+            activeHls.autoLevelCapping = nextCap;
+          }
         }
       });
 
@@ -394,9 +1026,9 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
     }, []);
 
     useEffect(() => {
-      const normalizedLatestUrl = normalizePlaybackUrl(latestWatchUrl);
-      const normalizedCurrentUrl = normalizePlaybackUrl(watchUrl);
-      const normalizedPopupUrl = normalizePlaybackUrl(popupNewStreamUrl);
+      const normalizedLatestUrl = normalizeCanonicalCompareUrl(latestWatchUrl);
+      const normalizedCurrentUrl = normalizeCanonicalCompareUrl(watchUrl);
+      const normalizedPopupUrl = normalizeCanonicalCompareUrl(popupNewStreamUrl);
       const shouldPromptUpdate = hasLoadedSavedProgress &&
         normalizedLatestUrl &&
         normalizedCurrentUrl &&
@@ -570,9 +1202,25 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       const video = getVideo(ref, innerRef);
       if (!video) return;
 
-      // Determine target time to resume playback at (e.g. for audio switches)
+      if (prevStreamSrcRef.current !== src) {
+        prevStreamSrcRef.current = src;
+        rejectedCodecSignaturesRef.current.clear();
+        requestedQualityOnReloadRef.current = null;
+        qualitySwitchResumeRef.current = null;
+        activeQualityFamilyRef.current = '';
+      }
+
+      // Determine target time to resume playback at (e.g. for audio or cross-codec quality switches)
       let targetResumeTime = 0;
-      if (isFirstLoadRef.current) {
+      const qualitySwitchResume = qualitySwitchResumeRef.current;
+      qualitySwitchResumeRef.current = null;
+      if (qualitySwitchResume) {
+        isFirstLoadRef.current = false;
+        targetResumeTime = qualitySwitchResume.time;
+        if (qualitySwitchResume.wasPlaying) {
+          shouldPlayOnLoadRef.current = true;
+        }
+      } else if (isFirstLoadRef.current) {
         isFirstLoadRef.current = false;
       } else if (isConfirmUpdateRef.current) {
         isConfirmUpdateRef.current = false;
@@ -581,11 +1229,12 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         // This is a manual audio switch! Resume from current time
         targetResumeTime = videoProgressRef.current.currentTime;
       }
+      const initialHlsStartPos = targetResumeTime > 0 ? targetResumeTime : 0;
 
       // Reset seek positions and offsets on stream source change
       timeOffsetRef.current = 0;
       pendingSeekRef.current = null;
-      setCurrentTime(targetResumeTime);
+      emitCurrentTime(targetResumeTime);
       setDuration(0);
 
       // Load saved volume
@@ -598,12 +1247,36 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       let preparedCleanup: (() => void) | null = null;
       let onLoadedMetadataForResume: (() => void) | null = null;
       let networkErrorRetries = 0;
+      let frameWatchAnchor: { time: number; frames: number; triggered: boolean } | null = null;
+      let stallsAtMinLevel = 0;
+      let smoothProgressAnchorTime = -1;
+
+      const rollbackCrossCodecToAuto = (badLevelIndex?: number) => {
+        if (!enableQualityMenuRef.current || cancelled) return;
+        const activeHls = hls || hlsRef.current;
+        const badIdx = typeof badLevelIndex === 'number' && badLevelIndex >= 0
+          ? badLevelIndex
+          : (activeHls?.currentLevel ?? -1);
+        const sig = badIdx >= 0
+          ? (activeLevelSignaturesRef.current[badIdx] || (activeHls?.levels[badIdx] ? getLevelCodecSignature(activeHls.levels[badIdx]) : ''))
+          : '';
+        if (sig) {
+          rejectedCodecSignaturesRef.current.add(sig);
+        }
+        const curTime = Math.max((video.currentTime || 0) - timeOffsetRef.current, videoProgressRef.current.currentTime || 0);
+        qualitySwitchResumeRef.current = {
+          time: Math.max(0, curTime),
+          wasPlaying: !video.paused && !video.ended,
+        };
+        requestedQualityOnReloadRef.current = -1;
+        setQualityReloadNonce((n) => n + 1);
+      };
 
       const applyResumeOrAutoplay = () => {
         if (targetResumeTime > 0) {
           pendingSeekRef.current = targetResumeTime;
           video.currentTime = targetResumeTime;
-          setCurrentTime(targetResumeTime);
+          emitCurrentTime(targetResumeTime);
           video.play().catch(() => {});
         } else if (autoPlay || shouldPlayOnLoadRef.current) {
           video.play().catch(() => { });
@@ -611,68 +1284,389 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         }
       };
 
+      const reportNativeError = () => onErrorRef.current?.();
       const loadPlaybackSource = (playbackSrc: string) => {
         if (cancelled) return;
+        const isProxiedPlayback = /\/hls-proxy\b/i.test(playbackSrc);
 
         if (Hls.isSupported()) {
-          hls = new Hls(HLS_CONFIG);
+          const hasExtSubs = hasExternalSubtitlesRef.current;
+          const targetLang = origLangRef.current;
+          hls = new Hls({
+            ...HLS_CONFIG,
+            ...(initialHlsStartPos > 0 ? { startPosition: initialHlsStartPos } : {}),
+            ...(targetLang ? { audioPreference: { lang: targetLang } } : {}),
+            ...(hasExtSubs
+              ? {
+                  enableWebVTT: false,
+                  enableIMSC1: false,
+                  enableCEA708Captions: false,
+                  renderTextTracksNatively: false,
+                }
+              : {}),
+          });
           hls.loadSource(playbackSrc);
           hls.attachMedia(video);
 
           // Track media error recovery attempts
           let mediaErrorRecoveries = 0;
-          // Track consecutive non-fatal fragment failures
+          // Track consecutive non-fatal fragment failures and startLoad restarts
           let consecutiveFragErrors = 0;
+          let consecutiveFragRestarts = 0;
+          let nonAvcErrors = 0;
 
           hls.on(Hls.Events.MANIFEST_PARSED, (_, data: { levels: Level[] }) => {
             networkErrorRetries = 0;
             mediaErrorRecoveries = 0;
             consecutiveFragErrors = 0;
-            setQualities(parseQualities(data.levels));
-            setCurrentQuality(-1);
-            // Restore forced quality level if it was set before manifest reload
-            if (forcedQualityLevel.current !== null && hls) {
-              hls.currentLevel = forcedQualityLevel.current;
+            consecutiveFragRestarts = 0;
+            nonAvcErrors = 0;
+            frameWatchAnchor = null;
+
+            if (enableQualityMenuRef.current) {
+              const plan = analyzePreferredHlsLevels(data.levels, rejectedCodecSignaturesRef.current);
+              if (plan.belowMinHd) {
+                onErrorRef.current?.();
+                hls?.destroy();
+                hlsRef.current = null;
+                return;
+              }
+              minQualityLevelRef.current = plan.minLevelIndex;
+              lockedSingleLevelRef.current = plan.lockedSingleLevelIndex;
+              activeLevelFamiliesRef.current = plan.levelFamilies;
+              activeLevelSignaturesRef.current = plan.levelSignatures;
+              activeAutoCapLevelRef.current = plan.autoCapLevelIndex;
+              setQualities(plan.menuQualities);
+
+              const requestedLevel = requestedQualityOnReloadRef.current;
+              requestedQualityOnReloadRef.current = null;
+
+              if (
+                requestedLevel !== null &&
+                requestedLevel >= 0 &&
+                data.levels[requestedLevel] &&
+                !rejectedCodecSignaturesRef.current.has(getLevelCodecSignature(data.levels[requestedLevel]))
+              ) {
+                hls!.autoLevelCapping = -1;
+                hls!.startLevel = requestedLevel;
+                hls!.currentLevel = requestedLevel;
+                hls!.nextLevel = requestedLevel;
+                activeQualityFamilyRef.current = plan.levelFamilies[requestedLevel] || getLevelVideoCodecFamily(data.levels[requestedLevel]);
+                setCurrentQuality(requestedLevel);
+              } else if (plan.lockedSingleLevelIndex !== null) {
+                hls!.autoLevelCapping = -1;
+                hls!.startLevel = plan.lockedSingleLevelIndex;
+                hls!.currentLevel = plan.lockedSingleLevelIndex;
+                hls!.nextLevel = plan.lockedSingleLevelIndex;
+                activeQualityFamilyRef.current = plan.levelFamilies[plan.lockedSingleLevelIndex] || 'avc';
+                // Keep UI selected as Auto (-1) while playback stays locked to the sole supported tier
+                setCurrentQuality(-1);
+              } else {
+                hls!.autoLevelCapping = computeSizeAwareAutoCap(
+                  data.levels,
+                  innerContainerRef.current,
+                  plan.minLevelIndex,
+                  plan.autoCapLevelIndex
+                );
+                if (plan.minBitrate > 0) {
+                  hls!.config.minAutoBitrate = Math.max(1, plan.minBitrate - 5000);
+                }
+                hls!.startLevel = plan.minLevelIndex;
+                activeQualityFamilyRef.current = plan.levelFamilies[plan.minLevelIndex] || 'avc';
+                setCurrentQuality(-1);
+                if (forcedQualityLevel.current !== null && forcedQualityLevel.current >= plan.minLevelIndex) {
+                  hls!.currentLevel = forcedQualityLevel.current;
+                }
+              }
+
+              // Async refine codec support via MediaCapabilities.decodingInfo() (e.g. catch unsupported 10-bit PQ HEVC profiles)
+              const levelsSnapshot = data.levels;
+              Promise.all(
+                levelsSnapshot.map(async (lvl, idx) => ({
+                  idx,
+                  sig: getLevelCodecSignature(lvl),
+                  ok: rejectedCodecSignaturesRef.current.has(getLevelCodecSignature(lvl))
+                    ? false
+                    : await verifyLevelMediaCapabilities(lvl),
+                }))
+              ).then((checks) => {
+                if (cancelled || !hlsRef.current) return;
+                let changed = false;
+                for (const c of checks) {
+                  if (!c.ok && !rejectedCodecSignaturesRef.current.has(c.sig)) {
+                    rejectedCodecSignaturesRef.current.add(c.sig);
+                    changed = true;
+                  }
+                }
+                if (!changed) return;
+                const refined = analyzePreferredHlsLevels(levelsSnapshot, rejectedCodecSignaturesRef.current);
+                if (refined.belowMinHd) {
+                  hlsRef.current.destroy();
+                  hlsRef.current = null;
+                  onErrorRef.current?.();
+                  return;
+                }
+                minQualityLevelRef.current = refined.minLevelIndex;
+                lockedSingleLevelRef.current = refined.lockedSingleLevelIndex;
+                activeLevelFamiliesRef.current = refined.levelFamilies;
+                activeLevelSignaturesRef.current = refined.levelSignatures;
+                activeAutoCapLevelRef.current = refined.autoCapLevelIndex;
+                setQualities(refined.menuQualities);
+
+                const activeLvl = hlsRef.current.currentLevel;
+                const activeSig = activeLvl >= 0 ? getLevelCodecSignature(levelsSnapshot[activeLvl]) : '';
+                if (activeSig && rejectedCodecSignaturesRef.current.has(activeSig)) {
+                  rollbackCrossCodecToAuto(activeLvl);
+                } else if (hlsRef.current.currentLevel === -1 && refined.lockedSingleLevelIndex === null) {
+                  hlsRef.current.autoLevelCapping = computeSizeAwareAutoCap(
+                    levelsSnapshot,
+                    innerContainerRef.current,
+                    refined.minLevelIndex,
+                    refined.autoCapLevelIndex
+                  );
+                }
+              }).catch(() => { /* keep initial sync plan */ });
+            } else {
+              minQualityLevelRef.current = 0;
+              lockedSingleLevelRef.current = null;
+              activeAutoCapLevelRef.current = null;
+              activeQualityFamilyRef.current = '';
+              setQualities(parseQualities(data.levels));
+              setCurrentQuality(-1);
+              if (data.levels.length > 1 && hls) {
+                hls.autoLevelCapping = computeSizeAwareAutoCap(
+                  data.levels,
+                  innerContainerRef.current,
+                  0,
+                  null
+                );
+              }
+              // Restore forced quality level if it was set before manifest reload
+              if (forcedQualityLevel.current !== null && hls) {
+                hls.currentLevel = forcedQualityLevel.current;
+              }
             }
+            if (hasExtSubs) {
+              requestAnimationFrame(() => applyExternalSubtitleModesRef.current?.());
+            }
+            syncAudioTracksFromHls(hls);
             applyResumeOrAutoplay();
           });
 
+          hls.on(Hls.Events.LEVEL_SWITCHING, (_, data) => {
+            if (!enableQualityMenuRef.current || !hls) return;
+            if (hls.currentLevel === -1 && data.height > 0 && data.height < 720) {
+              hls.nextLevel = minQualityLevelRef.current;
+            }
+          });
+
+          hls.on(Hls.Events.SUBTITLE_TRACK_SWITCH, () => {
+            if (hasExternalSubtitlesRef.current) {
+              requestAnimationFrame(() => applyExternalSubtitleModesRef.current?.());
+            }
+          });
+
+          hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, (_, data) => {
+            if (hasExternalSubtitlesRef.current) {
+              requestAnimationFrame(() => applyExternalSubtitleModesRef.current?.());
+              return;
+            }
+            if (!Array.isArray(data?.subtitleTracks)) return;
+            const mapped = data.subtitleTracks.map((tr, idx) => ({
+              id: typeof tr.id === 'number' ? tr.id : idx,
+              lang: tr.lang || 'und',
+              label: tr.name || tr.lang || `Subtitle ${idx + 1}`,
+            }));
+            setHlsSubTracks(mapped);
+          });
+
+          const syncAudioTracksFromHls = (hlsInstance: Hls | null) => {
+            if (!hlsInstance) return;
+            const tracks = hlsInstance.audioTracks || [];
+            if (tracks.length === 0) {
+              setHlsAudioTracks((prev) => (prev.length === 0 ? prev : []));
+              setCurrentAudioTrack((prev) => (prev === -1 ? prev : -1));
+              return;
+            }
+            const mapped = tracks.map((tr, idx) => ({
+              id: typeof tr.id === 'number' ? tr.id : idx,
+              name: tr.name || tr.lang || `Track ${idx + 1}`,
+              lang: tr.lang || '',
+            }));
+            setHlsAudioTracks((prev) => {
+              if (
+                prev.length === mapped.length &&
+                prev.every((tr, idx) => tr.id === mapped[idx].id && tr.name === mapped[idx].name && tr.lang === mapped[idx].lang)
+              ) {
+                return prev;
+              }
+              return mapped;
+            });
+
+            // Auto-switch to original language if user hasn't explicitly selected one
+            const targetLang = origLangRef.current;
+            if (!userSelectedAudioTrackRef.current && targetLang) {
+              const matchedIdx = matchAudioTrack(mapped, targetLang);
+              if (matchedIdx >= 0) {
+                const matchedTrack = mapped[matchedIdx];
+                applyHlsAudioOption(hlsInstance, {
+                  lang: matchedTrack.lang || (targetLang === 'cn' ? 'zh' : targetLang),
+                  name: matchedTrack.name,
+                });
+                if (hlsInstance.audioTrack !== matchedIdx) {
+                  console.log(`[AudioTrack] Auto-switching audio track from ${hlsInstance.audioTrack} to ${matchedIdx} for language "${targetLang}"`);
+                  hlsInstance.audioTrack = matchedIdx;
+                }
+                setCurrentAudioTrack((prev) => (prev === matchedIdx ? prev : matchedIdx));
+                return;
+              }
+            }
+
+            const activeId = hlsInstance.audioTrack;
+            const resolvedActiveId = activeId >= 0 ? activeId : 0;
+            setCurrentAudioTrack((prev) => (prev === resolvedActiveId ? prev : resolvedActiveId));
+          };
+          syncAudioTracksRef.current = syncAudioTracksFromHls;
+
+          hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => {
+            if (hlsRef.current) {
+              syncAudioTracksFromHls(hlsRef.current);
+            }
+          });
+
+          hls.on(Hls.Events.LEVEL_LOADED, () => {
+            if (hlsRef.current && !userSelectedAudioTrackRef.current) {
+              syncAudioTracksFromHls(hlsRef.current);
+            }
+          });
+
+          hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, (_, data) => {
+            if (typeof data?.id === 'number') {
+              setCurrentAudioTrack(data.id);
+              // If Hls.js auto-switched to a default track (e.g. English) but user didn't select it,
+              // re-assert the original language track up to 2 times if different.
+              if (!userSelectedAudioTrackRef.current && origLangRef.current && hlsRef.current && audioAutoAssertCountRef.current < 2) {
+                const tracks = hlsRef.current.audioTracks || [];
+                const mapped = tracks.map((tr, idx) => ({
+                  id: typeof tr.id === 'number' ? tr.id : idx,
+                  name: tr.name || tr.lang || `Track ${idx + 1}`,
+                  lang: tr.lang || '',
+                }));
+                const matchedIdx = matchAudioTrack(mapped, origLangRef.current);
+                if (matchedIdx >= 0 && data.id !== matchedIdx) {
+                  audioAutoAssertCountRef.current += 1;
+                  const targetTrack = mapped[matchedIdx];
+                  applyHlsAudioOption(hlsRef.current, {
+                    lang: targetTrack.lang || (origLangRef.current === 'cn' ? 'zh' : origLangRef.current),
+                    name: targetTrack.name,
+                  });
+                  hlsRef.current.audioTrack = matchedIdx;
+                  setCurrentAudioTrack(matchedIdx);
+                }
+              }
+            }
+          });
+
           hls.on(Hls.Events.FRAG_LOADED, () => {
-            // Fragment loaded successfully — reset consecutive error counter
+            // Fragment loaded successfully — reset consecutive error counters
             consecutiveFragErrors = 0;
-            // Adaptive prefetch: enable parallel segment loading when bandwidth
-            // is strong (≥3 Mbps), keep sequential when network is weak.
+            consecutiveFragRestarts = 0;
+            // Adaptive prefetch: avoid parallel segment contention when going through proxy;
+            // allow prefetch only for direct CDN streams above 12 Mbps.
             if (hls) {
               const bwBps = hls.bandwidthEstimate || 0; // bits per second
-              hls.config.startFragPrefetch = bwBps > ADAPTIVE_PREFETCH_BW_THRESHOLD;
+              hls.config.startFragPrefetch = !isProxiedPlayback && bwBps > ADAPTIVE_PREFETCH_BW_THRESHOLD;
             }
           });
 
           hls.on(Hls.Events.ERROR, (_event, data) => {
+            // Protect against frozen non-AVC (e.g. HEVC 2160p) append/decode errors by rolling back to clean AVC
+            const isNonAvcActive =
+              enableQualityMenuRef.current &&
+              hls &&
+              hls.currentLevel >= 0 &&
+              activeQualityFamilyRef.current !== '' &&
+              activeQualityFamilyRef.current !== 'avc';
+
+            if (
+              isNonAvcActive &&
+              (data.details === Hls.ErrorDetails.BUFFER_APPEND_ERROR ||
+                data.details === Hls.ErrorDetails.BUFFER_ADD_CODEC_ERROR ||
+                (data.fatal && data.type === Hls.ErrorTypes.MEDIA_ERROR))
+            ) {
+              nonAvcErrors += 1;
+              if (data.fatal || nonAvcErrors >= 2) {
+                rollbackCrossCodecToAuto(hls!.currentLevel);
+                return;
+              }
+            }
+
+            const handleFatalGiveUp = () => {
+              console.error(
+                '[EnhancedMoviePlayer] Fatal HLS error:',
+                data.type,
+                data.details,
+                data.reason || data.error?.message || ''
+              );
+              onErrorRef.current?.();
+              hls?.destroy();
+            };
+
             // ── Non-fatal error handling ──
             if (!data.fatal) {
-              // Track consecutive fragment load failures
-              if (data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR ||
-                  data.details === Hls.ErrorDetails.FRAG_LOAD_TIMEOUT) {
+              const nonFatalHttpCode = Number(data.response?.code || 0);
+              const isDeadSingleLevelFrag =
+                (data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR ||
+                  data.details === Hls.ErrorDetails.KEY_LOAD_ERROR) &&
+                (nonFatalHttpCode === 403 || nonFatalHttpCode === 404 || nonFatalHttpCode === 410) &&
+                (hls?.levels?.length || 0) <= 1 &&
+                video.readyState < 2;
+              if (isDeadSingleLevelFrag) {
+                handleFatalGiveUp();
+                return;
+              }
+              // Track consecutive fragment/key load failures; kick-start at most once so Hls.js can still escalate to fatal
+              if (
+                data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR ||
+                data.details === Hls.ErrorDetails.FRAG_LOAD_TIMEOUT ||
+                data.details === Hls.ErrorDetails.KEY_LOAD_ERROR ||
+                data.details === Hls.ErrorDetails.KEY_LOAD_TIMEOUT
+              ) {
                 consecutiveFragErrors += 1;
-                // After 3 consecutive fragment failures, kick-start loading
-                if (consecutiveFragErrors >= 3 && hls) {
+                if (consecutiveFragErrors >= 3 && hls && consecutiveFragRestarts < 1) {
                   consecutiveFragErrors = 0;
+                  consecutiveFragRestarts += 1;
                   hls.startLoad();
                 }
               }
-              // Buffer stall detected — proactively restart loading
-              if (data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR && hls) {
-                hls.startLoad();
-              }
+              // Buffer stall while an active fragment is still downloading must NOT call hls.startLoad(),
+              // because hls.js startLoad() invokes stopLoad() and aborts the in-flight segment request.
               return;
             }
 
             // ── Fatal error handling ──
             switch (data.type) {
               case Hls.ErrorTypes.NETWORK_ERROR: {
+                const httpCode = Number(data.response?.code || 0);
+                const isDeadAssetError =
+                  (data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR ||
+                    data.details === Hls.ErrorDetails.LEVEL_LOAD_ERROR ||
+                    data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR ||
+                    data.details === Hls.ErrorDetails.KEY_LOAD_ERROR) &&
+                  (httpCode === 403 || httpCode === 404 || httpCode === 410);
+                if (isDeadAssetError) {
+                  handleFatalGiveUp();
+                  break;
+                }
+                const isPrePlaybackHardNetworkFail =
+                  video.readyState < 2 &&
+                  (httpCode === 502 ||
+                    httpCode === 503 ||
+                    httpCode === 504 ||
+                    (httpCode === 0 && (typeof navigator === 'undefined' || navigator.onLine !== false)));
+                const maxNetworkRetries = isPrePlaybackHardNetworkFail ? 1 : FATAL_NETWORK_MAX_RETRIES;
                 networkErrorRetries += 1;
-                if (networkErrorRetries <= FATAL_NETWORK_MAX_RETRIES) {
+                if (networkErrorRetries <= maxNetworkRetries) {
                   // Exponential backoff: 1s, 2s, 4s, 8s, 16s
                   const delay = FATAL_NETWORK_BASE_DELAY_MS * Math.pow(2, networkErrorRetries - 1);
                   setTimeout(() => {
@@ -681,8 +1675,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
                     hls.startLoad(-1);
                   }, delay);
                 } else {
-                  hls?.destroy();
-                  if (onError) onError();
+                  handleFatalGiveUp();
                 }
                 break;
               }
@@ -698,29 +1691,50 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
                   hls?.recoverMediaError();
                 } else {
                   // Give up after 2 recovery attempts
-                  hls?.destroy();
-                  if (onError) onError();
+                  handleFatalGiveUp();
                 }
                 break;
               }
               default:
-                hls?.destroy();
-                if (onError) onError();
+                handleFatalGiveUp();
                 break;
             }
           });
           hlsRef.current = hls;
         } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
+          video.addEventListener('error', reportNativeError, { once: true });
           video.src = playbackSrc;
-          if (targetResumeTime > 0) {
-            onLoadedMetadataForResume = () => {
-              if (onLoadedMetadataForResume) {
-                video.removeEventListener('loadedmetadata', onLoadedMetadataForResume);
+          const selectNativeAudioTrack = () => {
+            const nativeVideo = video as VideoWithNativeAudioTracks;
+            const nativeTracks = nativeVideo.audioTracks;
+            const targetLang = origLangRef.current;
+            if (!nativeTracks || nativeTracks.length <= 1 || !targetLang || userSelectedAudioTrackRef.current) return;
+            const mapped = Array.from({ length: nativeTracks.length }, (_, idx) => ({
+              id: idx,
+              name: nativeTracks[idx]?.label || nativeTracks[idx]?.language || `Track ${idx + 1}`,
+              lang: nativeTracks[idx]?.language || '',
+            }));
+            const matchedIdx = matchAudioTrack(mapped, targetLang);
+            if (matchedIdx >= 0) {
+              for (let i = 0; i < nativeTracks.length; i += 1) {
+                nativeTracks[i].enabled = i === matchedIdx;
               }
+            }
+          };
+          onLoadedMetadataForResume = () => {
+            if (onLoadedMetadataForResume) {
+              video.removeEventListener('loadedmetadata', onLoadedMetadataForResume);
+            }
+            selectNativeAudioTrack();
+            if (hasExternalSubtitlesRef.current) {
+              applyExternalSubtitleModesRef.current?.();
+            }
+            if (targetResumeTime > 0) {
               applyResumeOrAutoplay();
-            };
-            video.addEventListener('loadedmetadata', onLoadedMetadataForResume);
-          } else {
+            }
+          };
+          video.addEventListener('loadedmetadata', onLoadedMetadataForResume);
+          if (targetResumeTime <= 0) {
             applyResumeOrAutoplay();
           }
         }
@@ -763,8 +1777,44 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         }
 
         const correctedTime = rawTime - timeOffsetRef.current;
-        setCurrentTime(correctedTime);
+        emitCurrentTime(correctedTime);
         setIsBuffering(false);
+        if (!video.paused) {
+          if (smoothProgressAnchorTime < 0) {
+            smoothProgressAnchorTime = rawTime;
+          } else if (rawTime - smoothProgressAnchorTime >= 10) {
+            stallsAtMinLevel = 0;
+            smoothProgressAnchorTime = rawTime;
+          }
+        }
+
+        // Runtime frozen-video guard for cross-codec levels (e.g. HEVC 2160p audio plays while video frame stays frozen)
+        if (
+          enableQualityMenuRef.current &&
+          hls &&
+          hls.currentLevel >= 0 &&
+          activeQualityFamilyRef.current !== '' &&
+          activeQualityFamilyRef.current !== 'avc' &&
+          !video.paused &&
+          video.readyState >= 2
+        ) {
+          const totalFrames =
+            typeof video.getVideoPlaybackQuality === 'function'
+              ? video.getVideoPlaybackQuality().totalVideoFrames
+              : -1;
+          if (totalFrames >= 0) {
+            if (!frameWatchAnchor) {
+              frameWatchAnchor = { time: rawTime, frames: totalFrames, triggered: false };
+            } else if (!frameWatchAnchor.triggered && rawTime - frameWatchAnchor.time >= 2.5) {
+              if (totalFrames - frameWatchAnchor.frames <= 1 || video.videoWidth === 0) {
+                frameWatchAnchor.triggered = true;
+                rollbackCrossCodecToAuto(hls.currentLevel);
+              }
+            }
+          }
+        } else {
+          frameWatchAnchor = null;
+        }
       };
       // ── Debounced buffering: hide micro-stalls under 500ms ──
       const onWaiting = () => {
@@ -787,21 +1837,36 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
           stallTimestamps.current = stallTimestamps.current.filter(t => now - t < STALL_WINDOW_MS);
 
           if (stallTimestamps.current.length >= STALL_THRESHOLD) {
-            // Too many stalls — force lower quality
+            // Too many stalls — force lower quality, or fail over if already stuck at minimum HD level
             const hls = hlsRef.current;
+            let dropped = false;
             if (hls && hls.levels.length > 1) {
+              const minSafeLvl = enableQualityMenuRef.current ? minQualityLevelRef.current : 0;
               const currentLevel = hls.currentLevel === -1 ? hls.loadLevel : hls.currentLevel;
-              // Drop one level below current (minimum is 0 = lowest quality)
-              const newLevel = Math.max(0, currentLevel - 1);
-              if (forcedQualityLevel.current === null || newLevel < forcedQualityLevel.current) {
+              // Drop one level below current, clamped above low-quality tiers in Bilingual mode
+              const newLevel = Math.max(minSafeLvl, currentLevel - 1);
+              if (newLevel < currentLevel && (forcedQualityLevel.current === null || newLevel < forcedQualityLevel.current)) {
                 forcedQualityLevel.current = newLevel;
                 hls.currentLevel = newLevel;
                 hls.nextLevel = newLevel;
                 setCurrentQuality(newLevel);
+                dropped = true;
+                stallsAtMinLevel = 0;
               }
             }
-            // Reset stall counter after applying drop
+            // Reset stall counter after applying drop or recording a sustained min-level stall cycle
             stallTimestamps.current = [];
+
+            if (!dropped && enableQualityMenuRef.current && !video.paused && !video.ended) {
+              stallsAtMinLevel += 1;
+              smoothProgressAnchorTime = video.currentTime || 0;
+              if (stallsAtMinLevel >= 2) {
+                console.warn('[EnhancedMoviePlayer] Repeated buffering stalls at minimum HD tier; failing over to backup source.');
+                onErrorRef.current?.();
+                hls?.destroy();
+                return;
+              }
+            }
 
             // Reset recovery timer
             if (qualityRecoveryTimer.current) { clearTimeout(qualityRecoveryTimer.current); qualityRecoveryTimer.current = null; }
@@ -826,14 +1891,33 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
               forcedQualityLevel.current = null;
               const hls = hlsRef.current;
               if (hls) {
-                hls.currentLevel = -1; // Restore ABR auto
-                setCurrentQuality(-1);
+                const locked = enableQualityMenuRef.current ? lockedSingleLevelRef.current : null;
+                if (locked !== null) {
+                  hls.currentLevel = locked;
+                  setCurrentQuality(-1);
+                } else {
+                  const minSafe = enableQualityMenuRef.current ? minQualityLevelRef.current : 0;
+                  const codecCap = enableQualityMenuRef.current ? activeAutoCapLevelRef.current : null;
+                  hls.autoLevelCapping = computeSizeAwareAutoCap(
+                    hls.levels || [],
+                    innerContainerRef.current,
+                    minSafe,
+                    codecCap
+                  );
+                  hls.currentLevel = -1; // Restore ABR auto
+                  setCurrentQuality(-1);
+                }
               }
             }
           }, QUALITY_RECOVERY_MS);
         }
       };
-      const onSeeking = () => { setIsSeeking(true); lastSeekTimestampRef.current = Date.now(); };
+      const onSeeking = () => {
+        setIsSeeking(true);
+        lastSeekTimestampRef.current = Date.now();
+        stallsAtMinLevel = 0;
+        smoothProgressAnchorTime = -1;
+      };
       const onSeeked = () => {
         setIsSeeking(false);
         userSeekingRef.current = false;
@@ -868,6 +1952,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       video.addEventListener("webkitpresentationmodechanged", onWebKitPresentationMode);
 
       return () => {
+        video.removeEventListener('error', reportNativeError);
         cancelled = true;
         video.removeEventListener("loadedmetadata", onLoadedMetadata);
         video.removeEventListener("timeupdate", onTimeUpdate);
@@ -889,53 +1974,132 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         if (qualityRecoveryTimer.current) { clearTimeout(qualityRecoveryTimer.current); qualityRecoveryTimer.current = null; }
         forcedQualityLevel.current = null;
         stallTimestamps.current = [];
+        syncAudioTracksRef.current = null;
         if (hls) hls.destroy();
         hlsRef.current = null;
+        setHlsSubTracks([]);
         if (preparedCleanup) preparedCleanup();
       };
       // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [src, autoPlay, ref, cleanHlsInBrowser]);
+    }, [src, autoPlay, ref, cleanHlsInBrowser, qualityReloadNonce]);
 
-    // ─── Resume: check saved props → show popup ──────────────
+    // ─── Load external WebVTT subtitles into same-origin Blob URLs ───
     useEffect(() => {
-      // If Recently Watched progress hasn't loaded yet, keep controls hidden and don't check resume
-      if (hasLoadedSavedProgress === false) {
-        setControlsReady(false);
+      if (!externalSubtitles || externalSubtitles.length === 0) {
+        setResolvedSubtitles([]);
+        setActiveSubIndex(0);
         return;
       }
 
-      if (hasCheckedResumeRef.current) return;
+      let cancelled = false;
+      const createdBlobUrls: string[] = [];
 
-      // If video is already playing, skip resume check
-      const video = getVideo(ref, innerRef);
-      if (video && !video.paused) {
-        hasCheckedResumeRef.current = true;
-        setControlsReady(true);
-        return;
-      }
-
-      let activeSavedTime = savedTime || 0;
-
-      // Check if watch URL has changed (link phim bị đổi)
-      if (savedWatchUrl && watchUrl) {
-        if (!arePlaybackUrlsEqual(savedWatchUrl, watchUrl)) {
-          activeSavedTime = 0; // Reset progress — link phim đã thay đổi
+      const fetchSubtitleText = async (track: ExternalSubtitleTrack): Promise<string | null> => {
+        const candidates = [track.url, track.proxiedUrl].filter((u): u is string => Boolean(u));
+        for (const candidateUrl of candidates) {
+          try {
+            const resp = await fetch(candidateUrl, { cache: 'force-cache' });
+            if (!resp.ok) continue;
+            const rawText = await resp.text();
+            if (rawText && rawText.trim().length > 0) {
+              return /^\s*WEBVTT/i.test(rawText) ? rawText : `WEBVTT\n\n${rawText}`;
+            }
+          } catch {
+            // Try next URL candidate (e.g. backend proxy if CDN blocks direct CORS)
+          }
         }
-      }
+        return null;
+      };
 
-      hasCheckedResumeRef.current = true;
+      (async () => {
+        const loaded: Array<{ id: string; lang: string; label: string; blobUrl: string }> = [];
+        for (let i = 0; i < externalSubtitles.length; i += 1) {
+          const item = externalSubtitles[i];
+          const vttText = await fetchSubtitleText(item);
+          if (cancelled || !vttText) continue;
+          const blobUrl = URL.createObjectURL(new Blob([vttText], { type: 'text/vtt;charset=utf-8' }));
+          createdBlobUrls.push(blobUrl);
+          loaded.push({
+            id: item.id || `ext-sub-${i}`,
+            lang: item.lang || 'vi',
+            label: item.label || (item.lang?.toLowerCase().startsWith('vi') ? t('bilingualSubVi') : item.lang?.toUpperCase() || `Sub ${i + 1}`),
+            blobUrl,
+          });
+        }
 
-      if (activeSavedTime > 10) {
-        setControlsReady(false);
-        setResumePopup({ show: true, savedTime: activeSavedTime });
-      } else {
-        setControlsReady(true);
-      }
-    }, [savedTime, savedWatchUrl, watchUrl, ref, hasLoadedSavedProgress, isAndroid]);
+        if (cancelled) {
+          for (const url of createdBlobUrls) URL.revokeObjectURL(url);
+          return;
+        }
 
-    // ─── Resume handlers ────────────────────────────────────
+        const viIndex = loaded.findIndex((s) => s.lang.toLowerCase().startsWith('vi'));
+        setResolvedSubtitles(loaded);
+        setActiveSubIndex(loaded.length > 0 ? (viIndex >= 0 ? viIndex : 0) : -1);
+      })();
+
+      return () => {
+        cancelled = true;
+        for (const url of createdBlobUrls) URL.revokeObjectURL(url);
+      };
+    }, [externalSubtitles, t]);
+
+    // ─── Sync HTML5 TextTracks / HLS subtitleTrack mode ──────────
+    useEffect(() => {
+      const video = getVideo(ref, innerRef);
+      if (!video) return;
+
+      const syncTextTracks = () => {
+        if (disableNativeSubtitles) {
+          const tracks = video.textTracks;
+          for (let i = 0; i < tracks.length; i += 1) {
+            const tr = tracks[i];
+            if (tr.mode !== 'disabled') {
+              tr.mode = 'disabled';
+            }
+          }
+          if (hlsRef.current) {
+            hlsRef.current.subtitleDisplay = false;
+            hlsRef.current.subtitleTrack = -1;
+          }
+          return;
+        }
+        if (resolvedSubtitles.length > 0) {
+          const tracks = video.textTracks;
+          const targetSub = activeSubIndex >= 0 ? resolvedSubtitles[activeSubIndex] : null;
+          for (let i = 0; i < tracks.length; i += 1) {
+            const tr = tracks[i];
+            if (tr.kind !== 'subtitles' && tr.kind !== 'captions') continue;
+            const isActive = Boolean(
+              targetSub && (tr.label === targetSub.label || i === activeSubIndex)
+            );
+            const desiredMode = isActive ? 'showing' : 'disabled';
+            if (tr.mode !== desiredMode) {
+              tr.mode = desiredMode;
+            }
+          }
+        } else if (hlsRef.current && hlsSubTracks.length > 0) {
+          hlsRef.current.subtitleDisplay = activeSubIndex >= 0;
+          hlsRef.current.subtitleTrack = activeSubIndex >= 0 ? activeSubIndex : -1;
+        }
+      };
+
+      applyExternalSubtitleModesRef.current = syncTextTracks;
+      syncTextTracks();
+      const rafId = requestAnimationFrame(syncTextTracks);
+      video.textTracks?.addEventListener?.('addtrack', syncTextTracks);
+      video.textTracks?.addEventListener?.('change', syncTextTracks);
+      return () => {
+        cancelAnimationFrame(rafId);
+        video.textTracks?.removeEventListener?.('addtrack', syncTextTracks);
+        video.textTracks?.removeEventListener?.('change', syncTextTracks);
+        if (applyExternalSubtitleModesRef.current === syncTextTracks) {
+          applyExternalSubtitleModesRef.current = null;
+        }
+      };
+    }, [resolvedSubtitles, activeSubIndex, hlsSubTracks, src, ref, disableNativeSubtitles]);
+
+    // ─── Resume: check saved props → show popup ────────────────────
     const handleResumeContinue = useCallback(() => {
-      const savedTime = resumePopup.savedTime;
       setResumePopup({ show: false, savedTime: 0 });
       setResumeSeekPending(true);
       setShowResumeSkip(false);
@@ -945,8 +2109,9 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       if (!video) { setResumeSeekPending(false); return; }
 
       let finished = false;
+      let hasProgressedPastSeek = false;
       let seekApplied = false;
-      let target = savedTime;
+      let target = resumePopup.savedTime;
       let playRetryTimer: NodeJS.Timeout | null = null;
       let lastObservedTime = -1;
       let stagnantRetries = 0;
@@ -954,10 +2119,6 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       let timeAtResumeStart = 0;
       let hlsReloadAttempts = 0;
       let lastHlsReloadAt = 0;
-
-      const requestPlay = () => {
-        video.play().catch(() => {});
-      };
 
       const clearPlayRetry = () => {
         if (playRetryTimer) {
@@ -990,7 +2151,10 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
 
           const loadPosition = rawTime > 0 ? rawTime : target;
           const now = Date.now();
+          const hasSeekDrift = Math.abs(rawTime - target) > 5;
           const canReloadHls = stagnantRetries >= 2 &&
+            video.readyState >= 1 &&
+            (hasSeekDrift || hlsRef.current?.loadLevel === -1) &&
             hlsReloadAttempts < RESUME_HLS_RELOAD_MAX_ATTEMPTS &&
             now - lastHlsReloadAt >= RESUME_HLS_RELOAD_INTERVAL_MS;
 
@@ -1010,15 +2174,23 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
             video.currentTime = nudgedTarget;
           }
 
-          requestPlay();
+          video.play().catch(() => {});
           retryPlayAfterSeek();
         }, RESUME_PLAY_RETRY_INTERVAL_MS);
       };
 
-      function finish() {
-        if (finished || !video) return;
-        finished = true;
-        clearPlayRetry();
+      function clearAllResumeTimers(clearStuckTimer: boolean) {
+        if (resumeTimeoutRef.current) { clearTimeout(resumeTimeoutRef.current); resumeTimeoutRef.current = null; }
+        if (resumeSkipTimerRef.current) { clearTimeout(resumeSkipTimerRef.current); resumeSkipTimerRef.current = null; }
+        if (resumeCheckIntervalRef.current) { clearInterval(resumeCheckIntervalRef.current); resumeCheckIntervalRef.current = null; }
+        if (clearStuckTimer && resumeStuckTimerRef.current) {
+          clearTimeout(resumeStuckTimerRef.current);
+          resumeStuckTimerRef.current = null;
+        }
+      }
+
+      function removeResumeListeners() {
+        if (!video) return;
         video.removeEventListener('seeked', onSeeked);
         video.removeEventListener('playing', onPlaying);
         video.removeEventListener('timeupdate', onTimeUpdate);
@@ -1027,25 +2199,37 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         video.removeEventListener('loadedmetadata', handleMetaDataLoaded);
         video.removeEventListener('durationchange', handleMetaDataLoaded);
         video.removeEventListener('loadeddata', handleMetaDataLoaded);
-        if (resumeTimeoutRef.current) { clearTimeout(resumeTimeoutRef.current); resumeTimeoutRef.current = null; }
-        if (resumeSkipTimerRef.current) { clearTimeout(resumeSkipTimerRef.current); resumeSkipTimerRef.current = null; }
-        if (resumeCheckIntervalRef.current) { clearInterval(resumeCheckIntervalRef.current); resumeCheckIntervalRef.current = null; }
+      }
+
+      function finish(opts?: { preserveStuckNoticeCheck?: boolean }) {
+        if (!video) return;
+        if (!opts?.preserveStuckNoticeCheck) {
+          clearAllResumeTimers(true);
+        }
+        if (finished) return;
+        finished = true;
+        clearPlayRetry();
+        clearAllResumeTimers(!opts?.preserveStuckNoticeCheck);
+        if (!opts?.preserveStuckNoticeCheck) {
+          removeResumeListeners();
+        }
         setResumeSeekPending(false);
         setShowResumeSkip(false);
-        if (resumeStuckTimerRef.current) { clearTimeout(resumeStuckTimerRef.current); resumeStuckTimerRef.current = null; }
       }
 
       function finishIfPlaybackStarted() {
         if (!seekApplied || !video || video.paused) return;
         const rawTime = video.currentTime || 0;
         if (hasAdvancedPastResume(rawTime)) {
+          hasProgressedPastSeek = true;
+          removeResumeListeners();
           finish();
         }
       }
 
       function onSeeked() {
-        if (!seekApplied) return;
-        requestPlay();
+        if (finished || !seekApplied) return;
+        video?.play().catch(() => {});
       }
 
       function onPlaying() {
@@ -1053,16 +2237,12 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       }
 
       function onTimeUpdate() {
-        if (!seekApplied || !video || video.paused) return;
-        const rawTime = video.currentTime || 0;
-        if (hasAdvancedPastResume(rawTime)) {
-          finish();
-        }
+        finishIfPlaybackStarted();
       }
 
       function onCanPlay() {
-        if (!seekApplied) return;
-        requestPlay();
+        if (finished || !seekApplied) return;
+        video?.play().catch(() => {});
       }
 
       function doSeek() {
@@ -1074,27 +2254,30 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         if (resumeCheckIntervalRef.current) { clearInterval(resumeCheckIntervalRef.current); resumeCheckIntervalRef.current = null; }
 
         const dur = video.duration;
-        target = savedTime;
+        target = resumePopup.savedTime;
         if (dur && isFinite(dur) && dur > 0) {
-          if (savedTime >= dur * 0.98) {
+          if (audio === 'bilingual' && savedDuration && savedWatchUrl &&
+              !arePlaybackUrlsEqual(savedWatchUrl, watchUrl) &&
+              Math.abs(dur - savedDuration) > Math.max(60, savedDuration * 0.03)) {
+            video.currentTime = 0;
             finish();
             return;
           }
-          target = Math.min(savedTime, dur - 1);
+          if (resumePopup.savedTime >= dur * 0.98) {
+            finish();
+            return;
+          }
+          target = Math.min(resumePopup.savedTime, dur - 1);
           setDuration(dur);
         }
         seekApplied = true;
         pendingSeekRef.current = target;
-        setCurrentTime(target);
+        emitCurrentTime(target);
         timeAtResumeStart = target; // Ghi nhận mốc tua tới
 
-        // Android Chrome can consume the tap gesture if we seek first, leaving
-        // the video parked at the resume time. Start playback inside the tap
-        // gesture, then move the media pipeline to the saved position.
-        requestPlay();
         startHlsLoadAt(target);
         video.currentTime = target;
-        requestPlay();
+        video.play().catch(() => {});
         retryPlayAfterSeek();
       }
 
@@ -1110,19 +2293,29 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
 
       // Show "skip" option after 5s
       resumeSkipTimerRef.current = setTimeout(() => setShowResumeSkip(true), RESUME_SKIP_DELAY_MS);
-      // Hard timeout 15s — play from wherever we are
-      resumeTimeoutRef.current = setTimeout(() => finish(), RESUME_HARD_TIMEOUT_MS);
+      // Hard timeout 15s — fail over / surface stuck feedback if no metadata loaded, otherwise keep stuck monitor alive
+      resumeTimeoutRef.current = setTimeout(() => {
+        if (video.readyState === 0) {
+          finish();
+          if (enableQualityMenuRef.current && hlsRef.current) {
+            onErrorRef.current?.();
+            hlsRef.current.destroy();
+            hlsRef.current = null;
+          } else {
+            setResumeStuckNotice(true);
+          }
+          return;
+        }
+        finish({ preserveStuckNoticeCheck: true });
+      }, RESUME_HARD_TIMEOUT_MS);
 
-      // Fail-safe: Khởi tạo đếm ngược 5 giây. Nếu sau 5 giây video chưa tiến triển hoặc chưa được seek thành công, kích hoạt stuck notice.
+      // Fail-safe: nếu sau 25s vẫn kẹt không phát được thì hiển thị thông báo rõ ràng thay vì màn hình đen
       resumeStuckTimerRef.current = setTimeout(() => {
-        if (finished) return;
+        removeResumeListeners();
+        if (hasProgressedPastSeek) return;
         const timeNow = video.currentTime || 0;
-        
-        // Nếu sau 5 giây mà chưa seek thành công (chưa chạy doSeek) 
-        // hoặc thời gian phát không tiến triển thực sự ít nhất là 1.0 giây so với mốc tua tới (target)
-        // hoặc video đang bị paused, ta coi như video bị stuck.
         const isStuck = !seekApplied || video.paused || (timeNow - timeAtResumeStart) < 1.0;
-        
+
         if (isStuck) {
           finish();
           setResumeStuckNotice(true);
@@ -1132,8 +2325,10 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       if (video.readyState >= 1) {
         doSeek();
       } else {
-        startHlsLoadAt(savedTime);
-        requestPlay();
+        if (!hlsRef.current || (hlsRef.current.levels && hlsRef.current.levels.length > 0)) {
+          startHlsLoadAt(resumePopup.savedTime);
+        }
+        video.play().catch(() => {});
         video.addEventListener('loadedmetadata', handleMetaDataLoaded);
         video.addEventListener('durationchange', handleMetaDataLoaded);
         video.addEventListener('loadeddata', handleMetaDataLoaded);
@@ -1144,7 +2339,44 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
           }
         }, 200);
       }
-    }, [resumePopup.savedTime, ref, startHlsLoadAt]);
+    }, [resumePopup.savedTime, ref, startHlsLoadAt, audio, savedDuration, savedWatchUrl, watchUrl, emitCurrentTime]);
+
+    useEffect(() => {
+      // If Recently Watched progress hasn't loaded yet, keep controls hidden and don't check resume
+      if (hasLoadedSavedProgress === false) {
+        setControlsReady(false);
+        return;
+      }
+
+      if (hasCheckedResumeRef.current) return;
+
+      // If video is already playing, skip resume check
+      const video = getVideo(ref, innerRef);
+      if (video && !video.paused) {
+        hasCheckedResumeRef.current = true;
+        setControlsReady(true);
+        return;
+      }
+
+      let activeSavedTime = savedTime || 0;
+
+      // Check if watch URL has changed (ignore volatile auth tokens and legacy bilingual virtual keys)
+      if (audio !== 'bilingual' && savedWatchUrl && watchUrl) {
+        const isLegacyBilingualMigration = savedWatchUrl.startsWith('bilingual:') && !watchUrl.startsWith('bilingual:');
+        if (!isLegacyBilingualMigration && !arePlaybackUrlsEqual(savedWatchUrl, watchUrl)) {
+          activeSavedTime = 0; // Reset progress — link phim đã thay đổi
+        }
+      }
+
+      hasCheckedResumeRef.current = true;
+
+      if (activeSavedTime > 10) {
+        setControlsReady(false);
+        setResumePopup({ show: true, savedTime: activeSavedTime });
+      } else {
+        setControlsReady(true);
+      }
+    }, [savedTime, savedWatchUrl, watchUrl, ref, hasLoadedSavedProgress, isAndroid, audio]);
 
     const handleResumeStartOver = useCallback(() => {
       setResumePopup({ show: false, savedTime: 0 });
@@ -1177,7 +2409,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       }
     }, [playFromStart, ref, saveProgressAtStart]);
 
-    // ─── Save progress (5 triggers: interval 10s, pause, seek single, seek debounce, beforeunload) ──
+    // ─── Save progress (5 triggers: interval 10s, pause, seek single, seek debounce, pagehide) ──
     const lastSavedTimeRef = useRef(0);
     const videoProgressRef = useRef<{ currentTime: number; duration: number }>({ currentTime: 0, duration: 0 });
     const hasEverPlayedRef = useRef(false);
@@ -1188,39 +2420,52 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       const video = getVideo(ref, innerRef);
       if (!video) return;
 
-      // When logged in, merge guest localStorage progress to DB, then clear it
+      // When logged in, migrate matching guest localStorage progress to DB and remove only after server confirms
       if (userId) {
         const targetAudio = audio || 'vietsub';
-        const movieKeyWithAudio = `movie-progress-${movieId}-${targetAudio}`;
-        const movieKeyFallback = `movie-progress-${movieId}`;
-        const tvKeyWithAudio = isTVShow && season && episode
-          ? `tvshow-progress-${movieId}-${season}-${episode}-${targetAudio}`
-          : null;
-        const tvKeyFallback = isTVShow && season && episode
-          ? `tvshow-progress-${movieId}-${season}-${episode}`
-          : null;
+        const includeLegacyFallback = targetAudio === 'vietsub';
+        const candidateKeys = isTVShow
+          ? (season && episode
+              ? [
+                  `tvshow-progress-${movieId}-${season}-${episode}-${targetAudio}`,
+                  ...(includeLegacyFallback ? [`tvshow-progress-${movieId}-${season}-${episode}`] : []),
+                ]
+              : [])
+          : [
+              `movie-progress-${movieId}-${targetAudio}`,
+              ...(includeLegacyFallback ? [`movie-progress-${movieId}`] : []),
+            ];
 
-        // Check if guest had progress worth migrating
-        const guestKey = tvKeyWithAudio || movieKeyWithAudio;
-        const guestData = localStorage.getItem(guestKey) || (tvKeyFallback ? localStorage.getItem(tvKeyFallback) : localStorage.getItem(movieKeyFallback));
-        if (guestData) {
+        const matchedKey = candidateKeys.find((key) => Boolean(localStorage.getItem(key))) || null;
+        const guestData = matchedKey ? localStorage.getItem(matchedKey) : null;
+        if (matchedKey && guestData) {
           try {
             const pd = JSON.parse(guestData);
-            if (pd.currentTime > 10) {
-              // Merge guest progress to new account (fire-and-forget)
-              api.post('/recently-watched', {
+            if (typeof pd?.currentTime === 'number' && pd.currentTime > 10) {
+              void api.post('/recently-watched', {
                 contentId: String(movieId), isTVShow: !!isTVShow,
                 season: isTVShow ? season : null, episode: isTVShow ? episode : null,
                 server, audio, currentTime: pd.currentTime, duration: pd.duration || 0,
-                title: pd.title || title || '', poster: pd.poster || poster || ''
-              }).catch(() => { });
+                title: pd.title || title || '', poster: pd.poster || poster || '',
+                watchUrl: pd.watchUrl || '',
+                subMode: pd.subMode,
+                subStackOrder: pd.subStackOrder,
+                subOffset: pd.subOffset,
+                subViOffset: pd.subViOffset,
+                subEnOffset: pd.subEnOffset,
+                subViTrack: pd.subViTrack,
+                subEnTrack: pd.subEnTrack,
+                ...(pd.bilingualMeta ? { bilingualMeta: pd.bilingualMeta } : {}),
+              })
+                .then(() => {
+                  try {
+                    localStorage.removeItem(matchedKey);
+                  } catch { /* ignore storage errors */ }
+                })
+                .catch(() => { /* preserve guest progress in localStorage on failure */ });
             }
           } catch { /* ignore parse errors */ }
         }
-        localStorage.removeItem(movieKeyWithAudio);
-        localStorage.removeItem(movieKeyFallback);
-        if (tvKeyWithAudio) localStorage.removeItem(tvKeyWithAudio);
-        if (tvKeyFallback) localStorage.removeItem(tvKeyFallback);
       }
 
       hasEverPlayedRef.current = false;
@@ -1239,26 +2484,42 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       };
       video.addEventListener('timeupdate', onTimeUpdateTrack);
 
-      const buildPayload = (ct: number, dur: number) => ({
-        contentId: String(movieId), isTVShow: !!isTVShow,
-        season: isTVShow ? season : null, episode: isTVShow ? episode : null,
-        server, audio, currentTime: ct, duration: dur,
-        title: title || '', poster: poster || '',
-        watchUrl: saveUrlRef.current || ''
-      });
+      const buildPayload = (ct: number, dur: number) => {
+        const subData = audio === 'bilingual'
+        ? {
+            ...subSettingsRef.current,
+            ...(bilingualMetaRef.current ? { bilingualMeta: bilingualMetaRef.current } : {}),
+          }
+        : {};
+        return {
+          contentId: String(movieId), isTVShow: !!isTVShow,
+          season: isTVShow ? season : null, episode: isTVShow ? episode : null,
+          server, audio, currentTime: ct, duration: dur,
+          title: title || '', poster: poster || '',
+          watchUrl: saveUrlRef.current || '',
+          ...subData,
+        };
+      };
 
       const saveToLocalStorage = (ct: number, dur: number) => {
         const targetAudio = audio || 'vietsub';
         const key = isTVShow && season && episode
           ? `tvshow-progress-${movieId}-${season}-${episode}-${targetAudio}`
           : `movie-progress-${movieId}-${targetAudio}`;
+        const subData = audio === 'bilingual'
+        ? {
+            ...subSettingsRef.current,
+            ...(bilingualMetaRef.current ? { bilingualMeta: bilingualMetaRef.current } : {}),
+          }
+        : {};
         localStorage.setItem(key, JSON.stringify({
           currentTime: ct, duration: dur, title: title || '', poster: poster || '',
           server: server || '', audio: audio || targetAudio,
           watchUrl: saveUrlRef.current || '',
           lastWatched: new Date().toISOString(),
           expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
-          ...(isTVShow && season && episode ? { season, episode } : {})
+          ...(isTVShow && season && episode ? { season, episode } : {}),
+          ...subData,
         }));
       };
 
@@ -1272,12 +2533,14 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
           if (!skipDedup && Math.abs(clampedCt - lastSavedTimeRef.current) < 5) return;
           lastSavedTimeRef.current = clampedCt;
           if (userId) {
+            const subData = audio === 'bilingual' ? subSettingsRef.current : {};
             // Update Zustand cache so Home/RecentlyWatched pages reflect latest progress
             useRecentlyWatchedStore.getState().upsertItem({
               id: String(movieId), server: server || '', audio: audio || '',
               currentTime: clampedCt, duration: dur,
               title: title || '', poster: poster || '',
               isTVShow: !!isTVShow, season, episode,
+              ...subData,
             });
             if (useBeacon) {
               // Use fetch with keepalive instead of sendBeacon (sendBeacon can't send auth headers)
@@ -1330,26 +2593,25 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       video.addEventListener('seeked', onSeekedSave);
 
       // ── 5) Đóng tab — sendBeacon (no pause needed, just read currentTime) ──
-      const onBeforeUnload = () => {
+      const onPageHide = () => {
         // Grab latest corrected position right now
         const corrected = (video.currentTime || 0) - timeOffsetRef.current;
         videoProgressRef.current = { currentTime: corrected, duration: video.duration };
         save(true, true);
       };
-      window.addEventListener('beforeunload', onBeforeUnload);
+      window.addEventListener('pagehide', onPageHide);
 
       return () => {
         clearInterval(intervalId);
         if (seekDebounceRef.current) clearTimeout(seekDebounceRef.current);
-        // Unmount (Next.js navigation) — save with corrected time
-        const corrected = (video.currentTime || 0) - timeOffsetRef.current;
-        videoProgressRef.current = { currentTime: corrected, duration: video.duration };
+        // HLS may already be detached when navigating away. Keep the last valid position.
+        if (Number.isFinite(video.duration) && video.currentTime > 0) onTimeUpdateTrack();
         save(true, true);
         video.removeEventListener('play', onPlayMark);
         video.removeEventListener('timeupdate', onTimeUpdateTrack);
         video.removeEventListener('pause', onPauseSave);
         video.removeEventListener('seeked', onSeekedSave);
-        window.removeEventListener('beforeunload', onBeforeUnload);
+        window.removeEventListener('pagehide', onPageHide);
       };
     }, [movieId, server, audio, ref, title, poster, season, episode, isTVShow, userId, watchUrl]);
 
@@ -1376,8 +2638,58 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
     const changeQuality = useCallback((level: number) => {
       const hls = hlsRef.current;
       if (!hls) return;
-      hls.currentLevel = level; setCurrentQuality(level); setShowSettings(false);
-    }, []);
+
+      if (enableQualityMenuRef.current) {
+        const autoFamily = activeLevelFamiliesRef.current[minQualityLevelRef.current] || 'avc';
+        const targetFamily = level === -1
+          ? autoFamily
+          : (activeLevelFamiliesRef.current[level] || autoFamily);
+        const currentFamily = activeQualityFamilyRef.current || autoFamily;
+
+        if (targetFamily !== currentFamily) {
+          const video = getVideo(ref, innerRef);
+          const curTime = video
+            ? Math.max((video.currentTime || 0) - timeOffsetRef.current, videoProgressRef.current.currentTime || 0)
+            : videoProgressRef.current.currentTime;
+          const wasPlaying = Boolean(video && !video.paused && !video.ended);
+          qualitySwitchResumeRef.current = {
+            time: Math.max(0, curTime),
+            wasPlaying,
+          };
+          requestedQualityOnReloadRef.current = level;
+          setShowSettings(false);
+          setQualityReloadNonce((n) => n + 1);
+          return;
+        }
+
+        if (level === -1) {
+          if (lockedSingleLevelRef.current !== null) {
+            hls.autoLevelCapping = -1;
+            hls.currentLevel = lockedSingleLevelRef.current;
+            setCurrentQuality(-1);
+            setShowSettings(false);
+            return;
+          }
+          hls.autoLevelCapping = computeSizeAwareAutoCap(
+            hls.levels || [],
+            innerContainerRef.current,
+            minQualityLevelRef.current,
+            activeAutoCapLevelRef.current
+          );
+        }
+      } else if (level === -1) {
+        hls.autoLevelCapping = computeSizeAwareAutoCap(
+          hls.levels || [],
+          innerContainerRef.current,
+          0,
+          null
+        );
+      }
+
+      hls.currentLevel = level;
+      setCurrentQuality(level);
+      setShowSettings(false);
+    }, [ref]);
 
     const requestPiP = useCallback(async () => {
       const v = getVideo(ref, innerRef);
@@ -1471,10 +2783,10 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         switch (e.key.toLowerCase()) {
           case " ": case "k": e.preventDefault(); togglePlay(); break;
           case "arrowright":
-            if (!viewerMode) { const v = getVideo(ref, innerRef); if (v) { v.currentTime = Math.min(v.currentTime + 10, v.duration || v.currentTime + 10); setCurrentTime(Math.min((v.currentTime || 0) - timeOffsetRef.current, duration || Infinity)); } }
+            if (!viewerMode) { const v = getVideo(ref, innerRef); if (v) { v.currentTime = Math.min(v.currentTime + 10, v.duration || v.currentTime + 10); emitCurrentTime(Math.min((v.currentTime || 0) - timeOffsetRef.current, duration || Infinity)); } }
             break;
           case "arrowleft":
-            if (!viewerMode) { const v = getVideo(ref, innerRef); if (v) { v.currentTime = Math.max(v.currentTime - 10, 0); setCurrentTime(Math.max((v.currentTime || 0) - timeOffsetRef.current, 0)); } }
+            if (!viewerMode) { const v = getVideo(ref, innerRef); if (v) { v.currentTime = Math.max(v.currentTime - 10, 0); emitCurrentTime(Math.max((v.currentTime || 0) - timeOffsetRef.current, 0)); } }
             break;
           case "f": toggleFullscreen(); break;
           case "m": toggleMute(); break;
@@ -1483,16 +2795,57 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       };
       window.addEventListener("keydown", handler);
       return () => window.removeEventListener("keydown", handler);
-    }, [togglePlay, toggleFullscreen, toggleMute, ref, viewerMode, controlsReady, resumeSeekPending, duration, hasEndOverlay, showUpdatePopup]);
+    }, [togglePlay, toggleFullscreen, toggleMute, ref, viewerMode, controlsReady, resumeSeekPending, duration, hasEndOverlay, showUpdatePopup, emitCurrentTime]);
 
     const updateSeekPreview = useCallback((time: number, force = false) => {
       seekPositionRef.current = time;
       const now = performance.now();
       if (force || now - lastSeekUiUpdateRef.current >= SEEK_UI_UPDATE_INTERVAL_MS) {
         lastSeekUiUpdateRef.current = now;
-        setCurrentTime(time);
+        emitCurrentTime(time);
       }
+    }, [emitCurrentTime]);
+
+    const beginUserSeek = useCallback(() => {
+      userSeekingRef.current = true;
     }, []);
+
+    const finishUserSeek = useCallback(() => {
+      const v = getVideo(ref, innerRef);
+      if (v && duration > 0) {
+        pendingSeekRef.current = seekPositionRef.current;
+        v.currentTime = seekPositionRef.current;
+        updateSeekPreview(seekPositionRef.current, true);
+      }
+      userSeekingRef.current = false;
+    }, [duration, ref, updateSeekPreview]);
+
+    const hasExternalQualities = useMemo(
+      () =>
+        Boolean(
+          enableQualityMenu &&
+          externalQualityOptions &&
+          externalQualityOptions.filter((q) => q.index !== -1).length >= 2
+        ),
+      [enableQualityMenu, externalQualityOptions]
+    );
+
+    const handleSettingsSpeedChange = useCallback(
+      (val: number) => changeSpeed(val as AvailableSpeed),
+      [changeSpeed]
+    );
+
+    const handleSettingsQualityChange = useCallback(
+      (level: number) => {
+        if (hasExternalQualities) {
+          onExternalQualityChange?.(level);
+          setShowSettings(false);
+        } else {
+          changeQuality(level);
+        }
+      },
+      [hasExternalQualities, onExternalQualityChange, changeQuality]
+    );
 
     // ─── Seek helper (guard duration) ───────────────────────
     const seekTo = useCallback((pct: number) => {
@@ -1587,7 +2940,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
     return (
       <div
         ref={innerContainerRef}
-        className={`relative w-full h-full bg-black overflow-hidden select-none transition-all duration-300 ${showControls ? 'cursor-default' : 'cursor-none'}`}
+        className={`relative w-full h-full bg-black overflow-hidden select-none ${showControls ? 'cursor-default' : 'cursor-none'}`}
         style={PLAYER_ANTI_COPY_STYLE}
         onMouseDown={handlePointerDown}
         onMouseMove={handleUserInteraction}
@@ -1604,11 +2957,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         }}
       >
         <video
-          ref={(node) => {
-            (innerRef as React.MutableRefObject<HTMLVideoElement | null>).current = node;
-            if (typeof ref === "function") ref(node);
-            else if (ref && typeof ref === "object") (ref as React.MutableRefObject<HTMLVideoElement | null>).current = node;
-          }}
+          ref={setVideoElementRef}
           className="w-full h-full object-contain select-none"
           poster={poster}
           playsInline
@@ -1621,7 +2970,38 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
           onSelect={(e) => e.preventDefault()}
           onDragStart={(e) => e.preventDefault()}
           style={{ ...PLAYER_ANTI_COPY_STYLE, WebkitAppearance: 'none', WebkitOverflowScrolling: 'touch', objectFit: 'contain', backgroundColor: '#000' }}
-        />
+        >
+          {resolvedSubtitles.map((sub, idx) => (
+            <track
+              key={sub.id}
+              kind="subtitles"
+              src={sub.blobUrl}
+              srcLang={sub.lang}
+              label={sub.label}
+              default={idx === activeSubIndex}
+            />
+          ))}
+        </video>
+
+        {subtitleOverlay ? (
+          <div
+            className="pointer-events-none absolute inset-x-0 z-[8] flex justify-center px-4 sm:px-8"
+            style={{
+              bottom: bilingualSubtitleSettings?.position === 'raised'
+                ? '6.75rem'
+                : bilingualSubtitleSettings?.position === 'top'
+                  ? undefined
+                  : '4.25rem',
+              top: bilingualSubtitleSettings?.position === 'top'
+                ? '4.25rem'
+                : undefined,
+              left: 0,
+              right: 0,
+            }}
+          >
+            {subtitleOverlay}
+          </div>
+        ) : null}
 
         {/* Edge-hold 2x speed zones — invisible, left/right 20% of player */}
         {!viewerMode && controlsReady && !resumeSeekPending && !hasEndOverlay && (
@@ -1867,7 +3247,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
                 <>
                   {/* Rewind 10s */}
                   <button
-                    onClick={(e) => { e.stopPropagation(); if (viewerMode) return; const v = getVideo(ref, innerRef); if (v) { v.currentTime = Math.max(v.currentTime - 10, 0); setCurrentTime(Math.max((v.currentTime || 0) - timeOffsetRef.current, 0)); } }}
+                    onClick={(e) => { e.stopPropagation(); if (viewerMode) return; const v = getVideo(ref, innerRef); if (v) { v.currentTime = Math.max(v.currentTime - 10, 0); emitCurrentTime(Math.max((v.currentTime || 0) - timeOffsetRef.current, 0)); } }}
                     className={`flex items-center justify-center w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-white/15 hover:bg-white/25 text-white transition ${viewerMode ? 'opacity-40 cursor-not-allowed' : ''}`}
                     aria-label="Rewind 10 seconds" title="Rewind 10 seconds"
                   >
@@ -1906,7 +3286,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
 
                   {/* Forward 10s */}
                   <button
-                    onClick={(e) => { e.stopPropagation(); if (viewerMode) return; const v = getVideo(ref, innerRef); if (v) { v.currentTime = Math.min(v.currentTime + 10, v.duration || v.currentTime + 10); setCurrentTime(Math.min((v.currentTime || 0) - timeOffsetRef.current, duration || Infinity)); } }}
+                    onClick={(e) => { e.stopPropagation(); if (viewerMode) return; const v = getVideo(ref, innerRef); if (v) { v.currentTime = Math.min(v.currentTime + 10, v.duration || v.currentTime + 10); emitCurrentTime(Math.min((v.currentTime || 0) - timeOffsetRef.current, duration || Infinity)); } }}
                     className={`flex items-center justify-center w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-white/15 hover:bg-white/25 text-white transition ${viewerMode ? 'opacity-40 cursor-not-allowed' : ''}`}
                     aria-label="Forward 10 seconds" title="Forward 10 seconds"
                   >
@@ -1926,7 +3306,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
             <div className={`flex items-center gap-4 ${showControls ? 'pointer-events-auto' : 'pointer-events-none'}`}>
               {/* Rewind 10s */}
               <button
-                onClick={(e) => { e.stopPropagation(); if (viewerMode) return; const v = getVideo(ref, innerRef); if (v) { v.currentTime = Math.max(v.currentTime - 10, 0); setCurrentTime(Math.max((v.currentTime || 0) - timeOffsetRef.current, 0)); } }}
+                onClick={(e) => { e.stopPropagation(); if (viewerMode) return; const v = getVideo(ref, innerRef); if (v) { v.currentTime = Math.max(v.currentTime - 10, 0); emitCurrentTime(Math.max((v.currentTime || 0) - timeOffsetRef.current, 0)); } }}
                 className={`flex items-center justify-center w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-transparent hover:bg-white/10 text-white transition ${showControls ? 'opacity-100' : 'opacity-0'} ${viewerMode ? 'opacity-40 cursor-not-allowed' : ''}`}
                 aria-label="Rewind 10 seconds" title="Rewind 10 seconds"
               >
@@ -1946,7 +3326,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
 
               {/* Forward 10s */}
               <button
-                onClick={(e) => { e.stopPropagation(); if (viewerMode) return; const v = getVideo(ref, innerRef); if (v) { v.currentTime = Math.min(v.currentTime + 10, v.duration || v.currentTime + 10); setCurrentTime(Math.min((v.currentTime || 0) - timeOffsetRef.current, duration || Infinity)); } }}
+                onClick={(e) => { e.stopPropagation(); if (viewerMode) return; const v = getVideo(ref, innerRef); if (v) { v.currentTime = Math.min(v.currentTime + 10, v.duration || v.currentTime + 10); emitCurrentTime(Math.min((v.currentTime || 0) - timeOffsetRef.current, duration || Infinity)); } }}
                 className={`flex items-center justify-center w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-transparent hover:bg-white/10 text-white transition ${showControls ? 'opacity-100' : 'opacity-0'} ${viewerMode ? 'opacity-40 cursor-not-allowed' : ''}`}
                 aria-label="Forward 10 seconds" title="Forward 10 seconds"
               >
@@ -1961,71 +3341,17 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         {/* Controls bar */}
         <div data-controls-bar className={`absolute inset-x-0 bottom-0 z-10 p-2 sm:p-3 flex flex-col gap-1.5 sm:gap-2 transition-all duration-500 ease-in-out transform ${!controlsReady || hasEndOverlay ? 'translate-y-full opacity-0 pointer-events-none' : showControls ? 'translate-y-0 opacity-100' : 'translate-y-full opacity-0'}`}>
           {/* Progress bar */}
-          <div
-            className={`relative w-full h-5 flex items-center group ${viewerMode ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'}`}
-            role="slider"
-            aria-valuenow={Math.floor(currentTime)}
-            aria-valuemin={0}
-            aria-valuemax={Math.floor(duration)}
-            aria-label="Video progress"
-            onClick={(e) => { e.stopPropagation(); if (viewerMode || !duration || !isFinite(duration)) return; const rect = e.currentTarget.getBoundingClientRect(); seekTo((e.clientX - rect.left) / rect.width); }}
-            onMouseDown={(e) => {
-              e.stopPropagation();
-              if (viewerMode || !duration || !isFinite(duration)) return;
-              const bar = e.currentTarget;
-              userSeekingRef.current = true;
-              const onMove = (ev: MouseEvent) => {
-                const rect = bar.getBoundingClientRect();
-                const x = Math.max(0, Math.min(ev.clientX - rect.left, rect.width));
-                const pct = x / rect.width;
-                updateSeekPreview(pct * duration);
-              };
-              const onUp = () => {
-                const v = getVideo(ref, innerRef);
-                if (v && duration > 0) {
-                  pendingSeekRef.current = seekPositionRef.current;
-                  v.currentTime = seekPositionRef.current;
-                  updateSeekPreview(seekPositionRef.current, true);
-                }
-                userSeekingRef.current = false;
-                document.removeEventListener('mousemove', onMove);
-                document.removeEventListener('mouseup', onUp);
-              };
-              document.addEventListener('mousemove', onMove);
-              document.addEventListener('mouseup', onUp);
-            }}
-            onTouchStart={(e) => {
-              e.stopPropagation();
-              if (viewerMode || !duration || !isFinite(duration)) return;
-              const bar = e.currentTarget;
-              userSeekingRef.current = true;
-              const onTouchMove = (ev: TouchEvent) => {
-                ev.preventDefault(); // Prevent page scroll while seeking
-                const touch = ev.touches[0];
-                const rect = bar.getBoundingClientRect();
-                const x = Math.max(0, Math.min(touch.clientX - rect.left, rect.width));
-                const pct = x / rect.width;
-                updateSeekPreview(pct * duration);
-              };
-              const onTouchEnd = () => {
-                const v = getVideo(ref, innerRef);
-                if (v && duration > 0) {
-                  pendingSeekRef.current = seekPositionRef.current;
-                  v.currentTime = seekPositionRef.current;
-                  updateSeekPreview(seekPositionRef.current, true);
-                }
-                userSeekingRef.current = false;
-                document.removeEventListener('touchmove', onTouchMove);
-                document.removeEventListener('touchend', onTouchEnd);
-              };
-              document.addEventListener('touchmove', onTouchMove, { passive: false });
-              document.addEventListener('touchend', onTouchEnd);
-            }}
-          >
-            <div className="absolute left-0 right-0 h-1 group-hover:h-1.5 rounded-full bg-white/20 transition-[height]" />
-            <div className="absolute left-0 h-1 group-hover:h-1.5 rounded-full bg-red-500 transition-[height]" style={{ width: duration > 0 ? `${(Math.min(currentTime, duration) / duration) * 100}%` : '0%' }} />
-            <div className="absolute w-3 h-3 sm:w-3.5 sm:h-3.5 rounded-full bg-red-500 shadow-lg opacity-0 group-hover:opacity-100 transition-opacity -translate-x-1/2" style={{ left: duration > 0 ? `${(Math.min(currentTime, duration) / duration) * 100}%` : '0%' }} />
-          </div>
+          <PlayerProgressBar
+            subscribeTime={subscribeCurrentTime}
+            getTimeSnapshot={getCurrentTimeSnapshot}
+            active={showControls}
+            duration={duration}
+            viewerMode={viewerMode}
+            onSeekTo={seekTo}
+            onBeginSeek={beginUserSeek}
+            onUpdateSeekPreview={updateSeekPreview}
+            onFinishSeek={finishUserSeek}
+          />
 
           <div className="flex items-center justify-between gap-1.5 sm:gap-2">
             <div className="flex items-center gap-1.5 sm:gap-2">
@@ -2054,24 +3380,90 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
                 </div>
               </div>
 
-              <span className="text-[10px] sm:text-xs text-gray-200 tabular-nums" aria-live="polite">
-                {formatTime(duration > 0 ? Math.min(currentTime, duration) : currentTime)} / {formatTime(duration)}
-              </span>
+              <PlayerTimeDisplay
+                subscribeTime={subscribeCurrentTime}
+                getTimeSnapshot={getCurrentTimeSnapshot}
+                active={showControls}
+                duration={duration}
+              />
             </div>
 
             <div className="flex items-center gap-1.5 sm:gap-2">
+              {(resolvedSubtitles.length > 0 || hlsSubTracks.length > 0) && (
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setShowSubMenu((prev) => !prev);
+                      setShowSettings(false);
+                    }}
+                    className={`px-2 py-1 sm:px-2.5 sm:py-1.5 rounded text-[11px] sm:text-xs font-bold border transition-colors ${
+                      activeSubIndex >= 0
+                        ? 'bg-amber-400 text-black border-amber-300'
+                        : 'bg-white/10 hover:bg-white/20 text-white border-white/15'
+                    }`}
+                    aria-label={t('playerSettings.subtitles')}
+                    title={t('playerSettings.subtitles')}
+                  >
+                    CC
+                  </button>
+                  {showSubMenu && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="absolute right-0 bottom-full mb-2 w-44 rounded-xl border border-white/15 bg-gray-950/95 backdrop-blur-md p-1.5 shadow-2xl z-30 text-xs"
+                    >
+                      <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-white/50">
+                        {t('playerSettings.subtitles')}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => { setActiveSubIndex(-1); setShowSubMenu(false); }}
+                        className={`w-full text-left px-2.5 py-1.5 rounded-lg flex items-center justify-between ${
+                          activeSubIndex < 0 ? 'bg-amber-400/20 text-amber-300 font-semibold' : 'text-white/80 hover:bg-white/10'
+                        }`}
+                      >
+                        <span>{t('playerSettings.subtitlesOff')}</span>
+                        {activeSubIndex < 0 ? <span>✓</span> : null}
+                      </button>
+                      {(resolvedSubtitles.length > 0 ? resolvedSubtitles : hlsSubTracks).map((sub, idx) => (
+                        <button
+                          key={sub.id}
+                          type="button"
+                          onClick={() => { setActiveSubIndex(idx); setShowSubMenu(false); }}
+                          className={`w-full text-left px-2.5 py-1.5 rounded-lg flex items-center justify-between ${
+                            activeSubIndex === idx ? 'bg-amber-400/20 text-amber-300 font-semibold' : 'text-white/80 hover:bg-white/10'
+                          }`}
+                        >
+                          <span className="truncate">{sub.label}</span>
+                          {activeSubIndex === idx ? <span>✓</span> : null}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <PlayerSettings
                 show={showSettings} speed={speed}
-                qualities={qualities} currentQuality={currentQuality}
-                onSpeedChange={(val) => changeSpeed(val as AvailableSpeed)}
-                onQualityChange={changeQuality} onToggle={toggleSettings}
+                qualities={hasExternalQualities ? externalQualityOptions! : qualities}
+                currentQuality={hasExternalQualities ? (activeExternalQualityIndex ?? 0) : currentQuality}
+                showQualityOptions={Boolean(enableQualityMenu)}
+                onSpeedChange={handleSettingsSpeedChange}
+                onQualityChange={handleSettingsQualityChange}
+                onToggle={toggleSettings}
                 disabled={viewerMode}
                 containerWidth={playerWidth}
+                containerHeight={playerHeight}
                 audioSettings={audioSettings}
                 onAudioSettingsChange={onAudioSettingsChange}
                 isPiPSupported={isPiPSupported}
                 isPiPActive={isPiPActive}
                 onTogglePiP={requestPiP}
+                bilingualSubtitleSettings={bilingualSubtitleSettings}
+                audioTracks={hlsAudioTracks}
+                currentAudioTrack={currentAudioTrack}
+                onAudioTrackChange={handleAudioTrackChange}
               />
 
               {/* PiP on desktop control bar — only shown when supported */}

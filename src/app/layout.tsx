@@ -26,14 +26,14 @@ const inter = Inter({
 });
 
 export const metadata: Metadata = {
-  metadataBase: new URL('https://moviesaw.vercel.app'),
+  metadataBase: new URL('https://entn.win'),
   referrer: "origin",
   title: "ENTN - Explore Movies, Games & Beyond",
   description: "Dive into a universe of entertainment: stream movies, play games, and enjoy AI-powered recommendations in one seamless platform.",
   openGraph: {
     title: "ENTN - Explore Movies, Games & Beyond",
     description: "Dive into a universe of entertainment: stream movies, play games, and enjoy AI-powered recommendations in one seamless platform.",
-    url: "https://moviesaw.vercel.app",
+    url: "https://entn.win",
     siteName: "ENTN",
     images: [
       {

@@ -357,7 +357,9 @@ export function applyAudioSettings(nodes: AudioNodes, settings: AudioSettings) {
   setAudioParam(nodes.highMidFilter.gain, values.highMidGain, nodes.audioCtx);
   setAudioParam(nodes.trebleFilter.frequency, values.trebleFrequency, nodes.audioCtx);
   setAudioParam(nodes.trebleFilter.gain, values.trebleGain, nodes.audioCtx);
-  nodes.saturator.curve = createSaturationCurve(values.saturationAmount);
+  const hasSaturation = values.saturationAmount > 0;
+  nodes.saturator.oversample = hasSaturation ? '2x' : 'none';
+  nodes.saturator.curve = hasSaturation ? createSaturationCurve(values.saturationAmount) : null;
   setAudioParam(nodes.compressor.threshold, values.compressorThreshold, nodes.audioCtx);
   setAudioParam(nodes.compressor.knee, values.compressorKnee, nodes.audioCtx);
   setAudioParam(nodes.compressor.ratio, values.compressorRatio, nodes.audioCtx);
@@ -404,7 +406,7 @@ export async function setupAudioNodes(
   trebleFilter.Q.value = 1;
 
   const saturator = audioCtx.createWaveShaper();
-  saturator.oversample = '2x';
+  saturator.oversample = 'none';
 
   const compressor = audioCtx.createDynamicsCompressor();
   const gain = audioCtx.createGain();

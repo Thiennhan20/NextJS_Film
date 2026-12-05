@@ -257,6 +257,23 @@ video {
   }
 }
 
+video::cue {
+  background-color: rgba(0, 0, 0, 0.75);
+  color: #ffffff;
+  font-size: clamp(0.95rem, 2.2vw, 1.35rem);
+  line-height: 1.4;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.95);
+}
+
+video::cue(.en) {
+  color: #fde68a;
+}
+
+video::cue(.vi) {
+  color: #ffffff;
+  font-weight: 600;
+}
+
 /* Hide scrollbar only for hero section */
 .hero-section {
   scrollbar-width: none; /* Firefox */

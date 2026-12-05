@@ -9,8 +9,16 @@ import { ChevronLeftIcon, ChevronRightIcon } from '@heroicons/react/24/outline'
 import useAuthStore from '@/store/useAuthStore'
 import { useRecentlyWatchedStore } from '@/store/useRecentlyWatchedStore'
 import api from '@/lib/axios'
-import { useTranslations } from 'next-intl'
+import { useLocale, useTranslations } from 'next-intl'
 import { useHorizontalDragScroll } from '@/hooks/useHorizontalDragScroll'
+
+import {
+  buildContinueWatchingUrl,
+  collectLocalWatchProgressItems,
+  formatWatchProgressAudioLabel,
+  formatWatchProgressServerLabel,
+  removeLocalWatchProgressItem,
+} from '@/lib/bilingual'
 
 interface RecentlyWatchedItem {
   id: string
@@ -44,6 +52,8 @@ const ContentCard = memo(({ item, index, onContinue, onRemove }: {
   onRemove: (item: RecentlyWatchedItem) => void
 }) => {
   const shouldReduceMotion = useReducedMotion()
+  const t = useTranslations('RecentlyWatched')
+  const locale = useLocale()
 
   const formatTime = useCallback((seconds: number) => {
     const hours = Math.floor(seconds / 3600)
@@ -61,10 +71,10 @@ const ContentCard = memo(({ item, index, onContinue, onRemove }: {
     const now = new Date()
     const diffInHours = Math.floor((now.getTime() - date.getTime()) / (1000 * 60 * 60))
 
-    if (diffInHours < 1) return 'Just now'
-    if (diffInHours < 24) return `${diffInHours}h ago`
-    return `${Math.floor(diffInHours / 24)}d ago`
-  }, [])
+    if (diffInHours < 1) return t('justNow')
+    if (diffInHours < 24) return t('hoursAgo', { count: diffInHours })
+    return t('daysAgo', { count: Math.floor(diffInHours / 24) })
+  }, [t])
 
   const progress = useMemo(() =>
     (item.currentTime / (item.duration || item.currentTime * 2)) * 100,
@@ -169,10 +179,10 @@ const ContentCard = memo(({ item, index, onContinue, onRemove }: {
 
         <div className="mt-1.5 flex items-center gap-1.5">
           <span className="text-xs bg-gray-700 text-gray-300 px-1.5 py-0.5 rounded">
-            {item.server}
+            {formatWatchProgressServerLabel(item.server, locale)}
           </span>
           <span className="text-xs bg-gray-700 text-gray-300 px-1.5 py-0.5 rounded">
-            {item.audio}
+            {formatWatchProgressAudioLabel(item.audio, locale)}
           </span>
         </div>
       </div>
@@ -263,80 +273,7 @@ export default function RecentlyWatched({ className = '' }: RecentlyWatchedProps
         return
       }
 
-      const items: RecentlyWatchedItem[] = []
-      const allKeys = Object.keys(localStorage)
-      let processedCount = 0
-      const MAX_PROCESS = 30 // Giảm từ 50 xuống 30
-
-      for (const key of allKeys) {
-        if (processedCount >= MAX_PROCESS) break
-
-        const isMovie = key.startsWith('movie-progress-')
-        const isTVShow = key.startsWith('tvshow-progress-')
-
-        if (!isMovie && !isTVShow) continue
-
-        const value = localStorage.getItem(key)
-        if (!value) continue
-
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        let progressData: any
-        try {
-          progressData = JSON.parse(value)
-        } catch {
-          continue
-        }
-
-        if (!progressData.currentTime || progressData.currentTime <= 0) continue
-
-        if (isMovie) {
-          const rawId = key.replace(/^movie-progress-/, '')
-          const id = rawId.replace(/-(vietsub|dubbed)$/i, '')
-          const detectedAudio = rawId.endsWith('-dubbed') ? 'dubbed' : 'vietsub'
-          const audio = progressData.audio || detectedAudio
-
-          items.push({
-            id,
-            server: progressData.server || 'server1',
-            audio: audio,
-            currentTime: progressData.currentTime,
-            duration: progressData.duration,
-            title: progressData.title,
-            poster: progressData.poster,
-            lastWatched: progressData.lastWatched || new Date().toISOString(),
-            isTVShow: false,
-            watchUrl: progressData.watchUrl || undefined,
-          })
-          processedCount++
-        } else if (isTVShow) {
-          const keyParts = key.replace(/^tvshow-progress-/, '').split('-')
-          if (keyParts.length < 3) continue
-
-          const [id, season, episode] = keyParts
-          const detectedAudio = keyParts[3] || 'vietsub'
-          const audio = progressData.audio || detectedAudio
-
-          items.push({
-            id,
-            server: progressData.server || 'server1',
-            audio: audio,
-            currentTime: progressData.currentTime,
-            duration: progressData.duration,
-            title: progressData.title,
-            poster: progressData.poster,
-            lastWatched: progressData.lastWatched || new Date().toISOString(),
-            isTVShow: true,
-            season: parseInt(season),
-            episode: parseInt(episode),
-            watchUrl: progressData.watchUrl || undefined,
-          })
-          processedCount++
-        }
-      }
-
-      const sortedItems = items.sort((a, b) =>
-        new Date(b.lastWatched || 0).getTime() - new Date(a.lastWatched || 0).getTime()
-      ).slice(0, 10) // Giảm từ 12 xuống 10 items
+      const sortedItems = collectLocalWatchProgressItems().slice(0, 10)
 
       cachedData = { items: sortedItems, timestamp: now }
 
@@ -372,13 +309,7 @@ export default function RecentlyWatched({ className = '' }: RecentlyWatchedProps
   }, [fetchRecentItems, isAuthChecked])
 
   const handleContinueWatching = useCallback((item: RecentlyWatchedItem) => {
-    if (item.isTVShow) {
-      const season = item.season || 1;
-      const episode = item.episode || 1;
-      router.push(`/tvshows/${item.id}/watch?season=${season}&episode=${episode}&server=${item.server || 'server1'}&audio=${item.audio || 'vietsub'}`)
-    } else {
-      router.push(`/movies/${item.id}/watch?server=${item.server || 'server1'}&audio=${item.audio || 'vietsub'}`)
-    }
+    router.push(buildContinueWatchingUrl(item))
   }, [router])
 
   const handleRemoveFromRecent = useCallback(async (item: RecentlyWatchedItem) => {
@@ -408,15 +339,7 @@ export default function RecentlyWatched({ className = '' }: RecentlyWatchedProps
         fetchRecentItems()
       }
     } else {
-      // Guest: delete from localStorage
-      const keyWithAudio = item.isTVShow && item.season && item.episode
-        ? `tvshow-progress-${item.id}-${item.season}-${item.episode}-${item.audio}`
-        : `movie-progress-${item.id}-${item.audio}`
-      const keyFallback = item.isTVShow && item.season && item.episode
-        ? `tvshow-progress-${item.id}-${item.season}-${item.episode}`
-        : `movie-progress-${item.id}`
-      localStorage.removeItem(keyWithAudio)
-      localStorage.removeItem(keyFallback)
+      removeLocalWatchProgressItem(item)
       cachedData = null // Invalidate cache
     }
   }, [userId, fetchRecentItems])

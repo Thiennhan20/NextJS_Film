@@ -12,6 +12,13 @@ export interface RecentlyWatchedItem {
   isTVShow?: boolean
   season?: number
   episode?: number
+  subMode?: string | null
+  subStackOrder?: string | null
+  subOffset?: number
+  subViOffset?: number
+  subEnOffset?: number
+  subViTrack?: number
+  subEnTrack?: number
 }
 
 interface RecentlyWatchedStore {

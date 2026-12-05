@@ -31,6 +31,10 @@ export default function SettingsClient() {
   const searchParams = useSearchParams()
   const isLoggedIn = isAuthenticated && !!user
   const selectedLanguage = languages.find((language) => language.code === locale) || languages[0]
+  const getLocalizedLanguageLabel = (code: string) =>
+    code === 'en'
+      ? (locale === 'vi' ? 'Tiếng Anh' : 'English')
+      : (locale === 'vi' ? 'Tiếng Việt' : 'Vietnamese')
 
   useEffect(() => {
     setMounted(true)
@@ -127,7 +131,7 @@ export default function SettingsClient() {
                     <h2 className="text-base sm:text-lg font-bold text-white">{t('languageSettings')}</h2>
                     <p className="mt-1 text-xs sm:text-sm text-gray-400">{t('languageDescription')}</p>
                     <p className="mt-2 text-xs text-gray-500">
-                      {t('currentLanguage')}: <span className="text-gray-300">{selectedLanguage.label}</span>
+                      {t('currentLanguage')}: <span className="text-gray-300">{getLocalizedLanguageLabel(selectedLanguage.code)}</span>
                     </p>
                   </div>
                 </div>
@@ -150,7 +154,7 @@ export default function SettingsClient() {
                       >
                         <div className="min-w-0">
                           <p className="text-sm font-semibold">{language.shortLabel}</p>
-                          <p className="truncate text-[11px] text-gray-400">{language.label}</p>
+                          <p className="truncate text-[11px] text-gray-400">{getLocalizedLanguageLabel(language.code)}</p>
                         </div>
                         {isSelected && <CheckIcon className="h-4 w-4 shrink-0 text-red-300" />}
                       </button>

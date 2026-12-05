@@ -33,6 +33,9 @@ import RelatedContent from '@/components/RelatedContent'
 import Comments from '@/components/Comments'
 import MediaPageLoading from '@/components/common/MediaPageLoading'
 import { useHorizontalDragScroll } from '@/hooks/useHorizontalDragScroll'
+import { useBilingualDetailSelection } from '@/hooks/useBilingualSources'
+import BilingualDetailRow from '@/components/detail/BilingualDetailRow'
+import { subModeToAudioKey } from '@/lib/bilingual'
 import {
   type MediaType,
   useMediaDetails,
@@ -181,6 +184,7 @@ export default function MovieDetailClient({ id }: MovieDetailClientProps) {
   }
 
   const tWatch = useTranslations('Watch')
+  const [playbackGroup, setPlaybackGroup] = useState<'standard' | 'bilingual'>('standard')
   const [selectedServer, setSelectedServer] = useState<'server1' | 'server2' | 'server3'>('server1')
   const [selectedAudio, setSelectedAudio] = useState<'vietsub' | 'dubbed' | ''>('vietsub')
   const [isServerMenuOpen, setIsServerMenuOpen] = useState(false)
@@ -191,6 +195,17 @@ export default function MovieDetailClient({ id }: MovieDetailClientProps) {
     hasVietsub: false,
     hasDubbed: false,
   })
+
+  const bilingual = useBilingualDetailSelection({
+    type: type === 'tv' ? 'tv' : 'movie',
+    tmdbId: media?.id || id,
+  })
+
+  useEffect(() => {
+    if (playbackGroup === 'bilingual' && bilingual.status !== 'loading' && !bilingual.available) {
+      setPlaybackGroup('standard')
+    }
+  }, [playbackGroup, bilingual.status, bilingual.available])
 
   const [isMounted, setIsMounted] = useState(false)
   const [serverCoords, setServerCoords] = useState<{ top: number; left: number; minWidth: number }>({ top: 0, left: 0, minWidth: 0 })
@@ -371,12 +386,17 @@ export default function MovieDetailClient({ id }: MovieDetailClientProps) {
   }, [selectedServer, selectedAudio, audioOptions, tWatch])
   const watchHref = useMemo(() => {
     const params = new URLSearchParams()
+    if (playbackGroup === 'bilingual' && bilingual.available) {
+      params.set('server', bilingual.selectedServer)
+      params.set('audio', subModeToAudioKey(bilingual.selectedSubMode))
+      return `${basePath}/watch?${params.toString()}`
+    }
     params.set('server', selectedServer)
     if (selectedServer !== 'server2') {
       params.set('audio', selectedAudio)
     }
     return `${basePath}/watch?${params.toString()}`
-  }, [basePath, selectedServer, selectedAudio])
+  }, [basePath, playbackGroup, bilingual.available, bilingual.selectedServer, bilingual.selectedSubMode, selectedServer, selectedAudio])
 
   if (loading) {
     return <MediaPageLoading label={text.loading} fullScreen />
@@ -647,68 +667,130 @@ export default function MovieDetailClient({ id }: MovieDetailClientProps) {
 
         <div className="col-span-1 lg:col-span-7 xl:col-span-8">
           <div className="relative rounded-2xl border border-white/[0.08] bg-[#111318] p-5 shadow-2xl shadow-black/20 sm:rounded-3xl sm:p-6">
-              {/* Dedicated Server & Audio Selectors Container */}
-              <div className="mb-5 flex flex-col justify-between gap-2.5 rounded-2xl border border-white/[0.08] bg-white/[0.03] p-3 backdrop-blur-xl relative z-30 sm:p-4 sm:flex-row sm:items-center sm:gap-3.5">
-                <div className="flex flex-col gap-2.5 w-full sm:flex-row sm:items-center sm:gap-3.5 sm:w-auto">
-                  {/* Server Custom Dropdown */}
-                  <div ref={serverPickerRef} className="relative w-full sm:w-auto">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (!isServerMenuOpen) updateServerCoords()
-                        setIsServerMenuOpen(!isServerMenuOpen)
-                        setIsAudioMenuOpen(false)
-                      }}
-                      className={`inline-flex w-full items-center justify-between gap-2.5 whitespace-nowrap rounded-xl border px-3.5 py-2.5 text-xs font-black text-white shadow-lg shadow-black/15 outline-none transition sm:w-auto sm:px-4 sm:text-sm ${
-                        isServerMenuOpen
-                          ? 'border-yellow-400/70 bg-yellow-400/[0.08] ring-2 ring-yellow-400/10'
-                          : 'border-white/10 bg-[#17191f] hover:border-white/20 hover:bg-[#1f222a]'
-                      }`}
-                    >
-                      <span className="inline-flex items-center gap-2 whitespace-nowrap">
-                        <ServerIcon className="h-4 w-4 shrink-0 text-yellow-300 sm:h-5 sm:w-5" />
-                        {tWatch(selectedServer) || (selectedServer === 'server1' ? 'Máy chủ 1' : selectedServer === 'server2' ? 'Máy chủ 2' : 'Máy chủ 3')}
+              {/* Dedicated Server & Audio Selectors Container (2 separate tiers: Vietsub/Dubbed + Bilingual EN-VI) */}
+              <div className="mb-5 space-y-3 rounded-2xl border border-white/[0.08] bg-white/[0.03] p-3 backdrop-blur-xl relative z-30 sm:p-4">
+                {/* Tier 1: Vietsub / Dubbed */}
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => setPlaybackGroup('standard')}
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault()
+                      setPlaybackGroup('standard')
+                    }
+                  }}
+                  className={`cursor-pointer rounded-xl border p-2.5 sm:p-3 transition-all ${
+                    playbackGroup === 'standard'
+                      ? 'border-yellow-400/35 bg-yellow-400/[0.04]'
+                      : 'border-white/[0.06] bg-white/[0.015] opacity-80 hover:opacity-100'
+                  }`}
+                >
+                  <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className={`text-xs sm:text-sm font-black ${playbackGroup === 'standard' ? 'text-white' : 'text-white/75'}`}>
+                        {tWatch('standardGroupTitle')}
                       </span>
-                      <ChevronDownIcon className={`h-3.5 w-3.5 shrink-0 text-white/45 transition-transform sm:h-4 sm:w-4 ${isServerMenuOpen ? 'rotate-180' : ''}`} />
-                    </button>
+                      {playbackGroup === 'standard' && (
+                        <span className="rounded-full bg-yellow-400/20 px-2 py-0.5 text-[10px] font-black text-yellow-300">
+                          {tWatch('bilingualSelected')}
+                        </span>
+                      )}
+                    </div>
+                    <span className="hidden md:inline-block text-[11px] font-bold uppercase tracking-wider text-white/40 whitespace-nowrap">
+                      {tWatch('serverAndAudio')}
+                    </span>
                   </div>
 
-                  {/* Audio Custom Dropdown */}
-                  <div ref={audioPickerRef} className="relative w-full sm:w-auto">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (!hasAudioOptions) return
-                        if (!isAudioMenuOpen) updateAudioCoords()
-                        setIsAudioMenuOpen(!isAudioMenuOpen)
-                        setIsServerMenuOpen(false)
-                      }}
-                      className={`inline-flex w-full items-center justify-between gap-2.5 whitespace-nowrap rounded-xl border px-3.5 py-2.5 text-xs font-black shadow-lg shadow-black/15 outline-none transition sm:w-auto sm:px-4 sm:text-sm ${
-                        hasAudioOptions
-                          ? isAudioMenuOpen
-                            ? 'border-pink-500/50 bg-pink-500/[0.08] text-white ring-2 ring-pink-500/10'
-                            : 'border-white/10 bg-[#17191f] text-white hover:border-white/20 hover:bg-[#1f222a]'
-                          : 'border-white/10 bg-[#17191f]/60 text-white/40 cursor-default'
-                      }`}
-                    >
-                      <span className="inline-flex items-center gap-2 whitespace-nowrap">
-                        <SpeakerWaveIcon className={`h-4 w-4 shrink-0 sm:h-5 sm:w-5 ${hasAudioOptions ? 'text-pink-400' : 'text-white/30'}`} />
-                        {audioLabel}
-                      </span>
-                      {hasAudioOptions && (
-                        <ChevronDownIcon className={`h-3.5 w-3.5 shrink-0 text-white/45 transition-transform sm:h-4 sm:w-4 ${isAudioMenuOpen ? 'rotate-180' : ''}`} />
-                      )}
-                    </button>
+                  <div className="flex flex-col gap-2.5 w-full sm:flex-row sm:items-center sm:gap-3.5 sm:w-auto">
+                    {/* Server Custom Dropdown */}
+                    <div ref={serverPickerRef} className="relative w-full sm:w-auto">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          setPlaybackGroup('standard')
+                          if (!isServerMenuOpen) updateServerCoords()
+                          setIsServerMenuOpen(!isServerMenuOpen)
+                          setIsAudioMenuOpen(false)
+                        }}
+                        className={`inline-flex w-full items-center justify-between gap-2.5 whitespace-nowrap rounded-xl border px-3.5 py-2.5 text-xs font-black text-white shadow-lg shadow-black/15 outline-none transition sm:w-auto sm:px-4 sm:text-sm ${
+                          isServerMenuOpen
+                            ? 'border-yellow-400/70 bg-yellow-400/[0.08] ring-2 ring-yellow-400/10'
+                            : playbackGroup === 'standard'
+                              ? 'border-white/15 bg-[#17191f] hover:border-white/25 hover:bg-[#1f222a]'
+                              : 'border-white/10 bg-[#17191f] hover:border-white/20 hover:bg-[#1f222a]'
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-2 whitespace-nowrap">
+                          <ServerIcon className="h-4 w-4 shrink-0 text-yellow-300 sm:h-5 sm:w-5" />
+                          {tWatch(selectedServer) || (selectedServer === 'server1' ? 'Máy chủ 1' : selectedServer === 'server2' ? 'Máy chủ 2' : 'Máy chủ 3')}
+                        </span>
+                        <ChevronDownIcon className={`h-3.5 w-3.5 shrink-0 text-white/45 transition-transform sm:h-4 sm:w-4 ${isServerMenuOpen ? 'rotate-180' : ''}`} />
+                      </button>
+                    </div>
+
+                    {/* Audio Custom Dropdown */}
+                    <div ref={audioPickerRef} className="relative w-full sm:w-auto">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          setPlaybackGroup('standard')
+                          if (!hasAudioOptions) return
+                          if (!isAudioMenuOpen) updateAudioCoords()
+                          setIsAudioMenuOpen(!isAudioMenuOpen)
+                          setIsServerMenuOpen(false)
+                        }}
+                        className={`inline-flex w-full items-center justify-between gap-2.5 whitespace-nowrap rounded-xl border px-3.5 py-2.5 text-xs font-black shadow-lg shadow-black/15 outline-none transition sm:w-auto sm:px-4 sm:text-sm ${
+                          hasAudioOptions
+                            ? isAudioMenuOpen
+                              ? 'border-pink-500/50 bg-pink-500/[0.08] text-white ring-2 ring-pink-500/10'
+                              : 'border-white/10 bg-[#17191f] text-white hover:border-white/20 hover:bg-[#1f222a]'
+                            : 'border-white/10 bg-[#17191f]/60 text-white/40 cursor-default'
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-2 whitespace-nowrap">
+                          <SpeakerWaveIcon className={`h-4 w-4 shrink-0 sm:h-5 sm:w-5 ${hasAudioOptions ? 'text-pink-400' : 'text-white/30'}`} />
+                          {audioLabel}
+                        </span>
+                        {hasAudioOptions && (
+                          <ChevronDownIcon className={`h-3.5 w-3.5 shrink-0 text-white/45 transition-transform sm:h-4 sm:w-4 ${isAudioMenuOpen ? 'rotate-180' : ''}`} />
+                        )}
+                      </button>
+                    </div>
                   </div>
                 </div>
 
-                <span className="hidden md:inline-block text-xs font-bold uppercase tracking-wider text-white/40 whitespace-nowrap">
-                  {tWatch('serverAndAudio')}
-                </span>
+                {/* Tier 2: Song ngữ Anh-Việt */}
+                <BilingualDetailRow
+                  onCheck={bilingual.refetch}
+                  isActive={playbackGroup === 'bilingual'}
+                  isMounted={isMounted}
+                  status={bilingual.status}
+                  slots={bilingual.slots}
+                  hasViSub={bilingual.hasViSub}
+                  hasEnSub={bilingual.hasEnSub}
+                  selectedServer={bilingual.selectedServer}
+                  selectedSubMode={bilingual.selectedSubMode}
+                  onSelectServer={(srv) => {
+                    bilingual.setSelectedServer(srv)
+                    setPlaybackGroup('bilingual')
+                    setIsServerMenuOpen(false)
+                    setIsAudioMenuOpen(false)
+                  }}
+                  onSelectSubMode={(mode) => {
+                    bilingual.setSelectedSubMode(mode)
+                    setPlaybackGroup('bilingual')
+                    setIsServerMenuOpen(false)
+                    setIsAudioMenuOpen(false)
+                  }}
+                />
               </div>
 
               {/* Server 2 Subtitle Tip */}
-              {selectedServer === 'server2' && (
+              {playbackGroup === 'standard' && selectedServer === 'server2' && (
                 <div className="-mt-3 mb-5 flex items-start gap-2.5 rounded-xl border border-amber-500/20 bg-amber-500/[0.07] px-3.5 py-2.5 text-xs text-amber-200/90 backdrop-blur-md">
                   <InformationCircleIcon className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
                   <span className="leading-relaxed">{tWatch('server2SubtitleTip')}</span>
@@ -716,7 +798,7 @@ export default function MovieDetailClient({ id }: MovieDetailClientProps) {
               )}
 
               {/* Server 3 Adblock Tip */}
-              {selectedServer === 'server3' && (
+              {playbackGroup === 'standard' && selectedServer === 'server3' && (
                 <div className="-mt-3 mb-5 flex items-start gap-2.5 rounded-xl border border-amber-500/20 bg-amber-500/[0.07] px-3.5 py-2.5 text-xs text-amber-200/90 backdrop-blur-md">
                   <InformationCircleIcon className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
                   <span className="leading-relaxed">{tWatch('server3AdblockTip')}</span>
@@ -746,6 +828,7 @@ export default function MovieDetailClient({ id }: MovieDetailClientProps) {
                         key={srv.key}
                         type="button"
                         onClick={() => {
+                          setPlaybackGroup('standard')
                           setSelectedServer(srv.key as 'server1' | 'server2' | 'server3')
                           setIsServerMenuOpen(false)
                         }}

@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useRef, type Dispatch, type SetStateAction } from "react";
 import { useTranslations } from "next-intl";
+import type { BilingualSubtitleSettings } from "@/lib/bilingual";
 import {
   AUDIO_PRESETS,
   type AudioSettings,
@@ -20,9 +21,11 @@ interface PlayerSettingsProps {
   qualities: Array<{ index: number; label: string }>;
   currentQuality: number;
   onQualityChange: (level: number) => void;
+  showQualityOptions?: boolean;
 
   // Container sizing for responsiveness
   containerWidth?: number;
+  containerHeight?: number;
 
   // Audio enhancement
   audioSettings?: AudioSettings;
@@ -32,9 +35,17 @@ interface PlayerSettingsProps {
   isPiPSupported?: boolean;
   isPiPActive?: boolean;
   onTogglePiP?: () => void;
+
+  // Bilingual Subtitles (isolated to Bilingual mode)
+  bilingualSubtitleSettings?: BilingualSubtitleSettings;
+
+  // Audio Tracks (HLS multi-audio track streams)
+  audioTracks?: Array<{ id: number; name: string; lang: string }>;
+  currentAudioTrack?: number;
+  onAudioTrackChange?: (trackId: number) => void;
 }
 
-type MenuView = "main" | "speed" | "quality" | "audio";
+type MenuView = "main" | "speed" | "quality" | "subtitles" | "audio" | "audio-tracks";
 
 function isPresetActive(settings: AudioSettings, presetSettings: AudioSettings) {
   return (
@@ -72,12 +83,18 @@ const PlayerSettings: React.FC<PlayerSettingsProps> = ({
   qualities,
   currentQuality,
   onQualityChange,
+  showQualityOptions = false,
   containerWidth = 0,
+  containerHeight = 0,
   audioSettings,
   onAudioSettingsChange,
   isPiPSupported = false,
   isPiPActive = false,
   onTogglePiP,
+  bilingualSubtitleSettings,
+  audioTracks,
+  currentAudioTrack = -1,
+  onAudioTrackChange,
 }) => {
   const [menuView, setMenuView] = useState<MenuView>("main");
   const containerRef = useRef<HTMLDivElement>(null);
@@ -109,6 +126,7 @@ const PlayerSettings: React.FC<PlayerSettingsProps> = ({
 
   // Determine responsiveness
   const isCompact = containerWidth > 0 && containerWidth < 460;
+  const dropdownMaxHeight = containerHeight > 0 ? Math.max(150, containerHeight - 72) : undefined;
 
   // Determine active audio preset label
   const getActiveAudioLabel = (): string => {
@@ -165,18 +183,19 @@ const PlayerSettings: React.FC<PlayerSettingsProps> = ({
       {/* Settings Dropdown Wrapper */}
       {show && (
         <div
-          className={`absolute bottom-full right-0 mb-3 bg-black/95 border border-white/10 rounded-xl shadow-2xl backdrop-blur-md transition-all duration-300 animate-fade-in z-50 overflow-hidden ${
+          className={`absolute bottom-full right-0 mb-3 bg-black/95 border border-white/10 rounded-xl shadow-2xl backdrop-blur-md transition-all duration-300 animate-fade-in z-50 overflow-hidden flex flex-col ${
             isCompact ? "p-1.5 w-[220px]" : "p-3 w-[270px] sm:w-[310px]"
           }`}
+          style={dropdownMaxHeight ? { maxHeight: `${dropdownMaxHeight}px` } : undefined}
           data-no-toggle
         >
           {/* 1. MAIN SETTINGS VIEW */}
           {menuView === "main" && (
             <div
-              className={`space-y-0.5 sm:space-y-1.5 ${
-                isCompact ? "max-h-[135px] overflow-y-auto pr-1 player-scrollbar scroll-smooth overscroll-contain" : ""
+              className={`space-y-0.5 sm:space-y-1.5 overflow-y-auto min-h-0 flex-1 pr-1 player-scrollbar scroll-smooth overscroll-contain ${
+                isCompact ? "max-h-[135px]" : ""
               }`}
-              style={isCompact ? { touchAction: 'pan-y', WebkitOverflowScrolling: 'touch' } : undefined}
+              style={{ touchAction: 'pan-y', WebkitOverflowScrolling: 'touch' }}
             >
               {/* Option 1: Tốc độ phát (Speed) */}
               <button
@@ -247,7 +266,76 @@ const PlayerSettings: React.FC<PlayerSettingsProps> = ({
                 </div>
               </button>
 
-              {/* Option 3: audio enhancement */}
+              {/* Option 2b: Phụ đề Song ngữ (Bilingual Subtitles) */}
+              {bilingualSubtitleSettings?.visible && (
+                <button
+                  onClick={() => setMenuView("subtitles")}
+                  className={`w-full flex items-center justify-between rounded-lg bg-white/0 hover:bg-white/5 text-left transition-all cursor-pointer group ${
+                    isCompact ? "px-2 py-1.5" : "px-2.5 py-2"
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1 pr-2">
+                    <svg
+                      className={`${isCompact ? "w-4 h-4" : "w-5 h-5"} text-gray-300 shrink-0 group-hover:text-white transition-colors`}
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.8"
+                      viewBox="0 0 24 24"
+                    >
+                      <rect x="3" y="5" width="18" height="14" rx="2" strokeLinecap="round" strokeLinejoin="round" />
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M7 14h4m3 0h3M7 10h2m3 0h5" />
+                    </svg>
+                    <span className="text-xs sm:text-sm font-semibold text-gray-200 group-hover:text-white transition-colors truncate">
+                      {t("playerSettings.subtitles")}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 text-gray-400 text-[10px] sm:text-xs shrink-0">
+                    <span className="group-hover:text-gray-300 transition-colors font-medium">
+                      {bilingualSubtitleSettings.displayedOffsetSec !== 0
+                        ? `${bilingualSubtitleSettings.displayedOffsetSec > 0 ? "+" : ""}${bilingualSubtitleSettings.displayedOffsetSec.toFixed(1)}s`
+                        : bilingualSubtitleSettings.canToggleStackOrder
+                          ? (bilingualSubtitleSettings.stackOrder === "en-top" ? "EN · VI" : "VI · EN")
+                          : "+0.0s"}
+                    </span>
+                    <svg className="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" strokeWidth="2.5" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M9 5l7 7-7 7" />
+                    </svg>
+                  </div>
+                </button>
+              )}
+
+              {/* Option 2c: Ngôn ngữ âm thanh (Audio Tracks) */}
+              {audioTracks && audioTracks.length > 1 && (
+                <button
+                  onClick={() => setMenuView("audio-tracks")}
+                  className={`w-full flex items-center justify-between rounded-lg bg-white/0 hover:bg-white/5 text-left transition-all cursor-pointer group ${
+                    isCompact ? "px-2 py-1.5" : "px-2.5 py-2"
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1 pr-2">
+                    <svg
+                      className={`${isCompact ? "w-4 h-4" : "w-5 h-5"} text-gray-300 shrink-0 group-hover:text-white transition-colors`}
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.8"
+                      viewBox="0 0 24 24"
+                    >
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M19.114 5.636a9 9 0 010 12.728M16.463 8.288a5.25 5.25 0 010 7.424M6.75 8.25l4.72-4.72a.75.75 0 011.28.53v15.88a.75.75 0 01-1.28.53l-4.72-4.72H4.51c-.88 0-1.704-.507-1.938-1.354A9.01 9.01 0 012.25 12c0-.83.216-1.61.59-2.28.234-.847 1.058-1.354 1.938-1.354h2.24z" />
+                    </svg>
+                    <span className="text-xs sm:text-sm font-semibold text-gray-200 group-hover:text-white transition-colors truncate">
+                      {t("playerSettings.audioTrack") || "Ngôn ngữ âm thanh"}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 text-gray-400 text-[10px] sm:text-xs shrink-0">
+                    <span className="group-hover:text-gray-300 transition-colors font-medium">
+                      {audioTracks.find((tr) => tr.id === currentAudioTrack)?.name || audioTracks[currentAudioTrack]?.name || audioTracks[0]?.name}
+                    </span>
+                    <svg className="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" strokeWidth="2.5" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M9 5l7 7-7 7" />
+                    </svg>
+                  </div>
+                </button>
+              )}
               {audioSettings && onAudioSettingsChange && (
                 <button
                   onClick={() => setMenuView("audio")}
@@ -462,6 +550,241 @@ const PlayerSettings: React.FC<PlayerSettingsProps> = ({
                     {t("playerSettings.auto")}
                   </span>
                 </button>
+                {showQualityOptions &&
+                  qualities
+                    .filter((q) => q.index !== -1)
+                    .map((q) => (
+                      <button
+                        key={q.index}
+                        onClick={() => onQualityChange(q.index)}
+                        className={`w-full flex items-center gap-2.5 rounded-lg text-left text-xs sm:text-sm transition-all cursor-pointer ${
+                          isCompact ? "px-2 py-1.5" : "px-3 py-2"
+                        } ${
+                          currentQuality === q.index ? "text-white bg-white/10 font-bold" : "text-gray-300 hover:bg-white/5"
+                        }`}
+                      >
+                        <span className="w-4 h-4 flex items-center justify-center shrink-0">
+                          {currentQuality === q.index && (
+                            <svg className="w-4 h-4 text-white" fill="none" stroke="currentColor" strokeWidth="3" viewBox="0 0 24 24">
+                              <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
+                            </svg>
+                          )}
+                        </span>
+                        <span className="flex items-center gap-1 select-none">
+                          {q.label}
+                        </span>
+                      </button>
+                    ))}
+              </div>
+            </div>
+          )}
+
+          {/* 3b. BILINGUAL SUBTITLES CUSTOMIZATION MENU */}
+          {menuView === "subtitles" && bilingualSubtitleSettings?.visible && (
+            <div data-no-toggle className="flex flex-col min-h-0 flex-1">
+              <div className="shrink-0">
+                {renderHeader(t("playerSettings.subtitles"))}
+              </div>
+              <div
+                className={`overflow-y-auto pr-1 player-scrollbar overscroll-contain flex-1 min-h-0 ${
+                  isCompact ? "space-y-1.5" : "space-y-2"
+                }`}
+                style={{ touchAction: 'pan-y', WebkitOverflowScrolling: 'touch' }}
+              >
+                {bilingualSubtitleSettings.canToggleStackOrder && (
+                  <button
+                    type="button"
+                    onClick={bilingualSubtitleSettings.onToggleStackOrder}
+                    className={`w-full flex items-center justify-between rounded-lg border border-white/10 bg-white/5 hover:bg-white/10 text-left transition-all cursor-pointer ${
+                      isCompact ? "px-2 py-1.5 text-[11px]" : "px-2.5 py-2 text-xs"
+                    }`}
+                  >
+                    <span className="font-semibold text-gray-200">
+                      {bilingualSubtitleSettings.stackOrder === "en-top"
+                        ? t("bilingualOrderEnTop")
+                        : t("bilingualOrderViTop")}
+                    </span>
+                    <span className="text-[11px] font-bold text-cyan-300 shrink-0 ml-2">
+                      ⇄
+                    </span>
+                  </button>
+                )}
+
+                {(['vi', 'en'] as const).map(lang => {
+                  const isVi = lang === 'vi';
+                  const tracks = isVi ? bilingualSubtitleSettings.viCandidates : bilingualSubtitleSettings.enCandidates;
+                  if (tracks.length < 2) return null;
+                  return (
+                    <label key={lang} className="flex items-center justify-between gap-2 text-xs text-gray-200">
+                      {t(isVi ? 'bilingualTrackVi' : 'bilingualTrackEn')}
+                      <select className="max-w-[65%] rounded bg-neutral-800 p-1.5"
+                        value={isVi ? bilingualSubtitleSettings.activeViIdx : bilingualSubtitleSettings.activeEnIdx}
+                        onChange={event => (isVi ? bilingualSubtitleSettings.onSelectViTrack :
+                          bilingualSubtitleSettings.onSelectEnTrack)(Number(event.target.value))}>
+                        {tracks.map((track, i) => <option key={track.url} value={i}>{i + 1}. {track.label}</option>)}
+                      </select>
+                    </label>
+                  );
+                })}
+
+                {/* Sync Offset Controls */}
+                <div className="rounded-lg bg-white/5 p-2 space-y-1.5 border border-white/5">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="text-[11px] font-medium text-gray-300">
+                      {t("bilingualSyncLabel")}
+                    </span>
+                    <div className="flex items-center gap-1">
+                      {(["all", "vi", "en"] as const).map((tgt) => (
+                        <button
+                          key={tgt}
+                          type="button"
+                          onClick={() => bilingualSubtitleSettings.onSyncTargetChange(tgt)}
+                          className={`rounded-md px-1.5 py-0.5 text-[11px] font-bold transition cursor-pointer ${
+                            bilingualSubtitleSettings.syncTarget === tgt
+                              ? "bg-cyan-500/25 text-cyan-200 border border-cyan-400/50"
+                              : "bg-white/5 text-gray-400 hover:text-white border border-transparent"
+                          }`}
+                        >
+                          {tgt === "all"
+                            ? t("bilingualSyncTargetAll")
+                            : tgt === "vi"
+                              ? t("bilingualSyncTargetVi")
+                              : t("bilingualSyncTargetEn")}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-5 gap-1">
+                    <button
+                      type="button"
+                      onClick={() => bilingualSubtitleSettings.onNudgeOffset(-2.0)}
+                      title="-2.0s"
+                      className="rounded-md border border-white/10 bg-white/5 hover:bg-white/15 py-1 text-[10px] font-bold text-gray-300 transition cursor-pointer text-center"
+                    >
+                      -2s
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => bilingualSubtitleSettings.onNudgeOffset(-0.5)}
+                      title="-0.5s"
+                      className="rounded-md border border-white/10 bg-white/5 hover:bg-white/15 py-1 text-[10px] font-bold text-gray-200 transition cursor-pointer text-center"
+                    >
+                      -0.5s
+                    </button>
+                    <button
+                      type="button"
+                      onClick={bilingualSubtitleSettings.onResetOffset}
+                      title="Reset 0s"
+                      className="rounded-md border border-white/10 bg-black/40 hover:bg-black/60 py-1 font-mono text-[10px] font-bold text-cyan-300 transition cursor-pointer text-center truncate"
+                    >
+                      {bilingualSubtitleSettings.displayedOffsetSec >= 0
+                        ? `+${bilingualSubtitleSettings.displayedOffsetSec.toFixed(1)}s`
+                        : `${bilingualSubtitleSettings.displayedOffsetSec.toFixed(1)}s`}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => bilingualSubtitleSettings.onNudgeOffset(0.5)}
+                      title="+0.5s"
+                      className="rounded-md border border-white/10 bg-white/5 hover:bg-white/15 py-1 text-[10px] font-bold text-gray-200 transition cursor-pointer text-center"
+                    >
+                      +0.5s
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => bilingualSubtitleSettings.onNudgeOffset(2.0)}
+                      title="+2.0s"
+                      className="rounded-md border border-white/10 bg-white/5 hover:bg-white/15 py-1 text-[10px] font-bold text-gray-300 transition cursor-pointer text-center"
+                    >
+                      +2s
+                    </button>
+                  </div>
+                </div>
+
+                {/* Subtitle Vertical Position Picker (avoid hardsubs) */}
+                {bilingualSubtitleSettings.onPositionChange && (
+                  <div className="rounded-lg bg-white/5 p-2 space-y-1.5 border border-white/5">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <span className="text-[11px] font-medium text-gray-300">
+                        {t("bilingualPositionLabel") || "Vị trí sub:"}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        {(["bottom", "raised", "top"] as const).map((pos) => {
+                          const isSelected = (bilingualSubtitleSettings.position || "bottom") === pos;
+                          return (
+                            <button
+                              key={pos}
+                              type="button"
+                              title={pos === "raised" ? t("bilingualPositionRaisedTip") : undefined}
+                              onClick={() => bilingualSubtitleSettings.onPositionChange?.(pos)}
+                              className={`rounded-md px-1.5 py-0.5 text-[11px] font-bold transition cursor-pointer ${
+                                isSelected
+                                  ? "bg-cyan-500/25 text-cyan-200 border border-cyan-400/50"
+                                  : "bg-white/5 text-gray-400 hover:text-white border border-transparent"
+                              }`}
+                            >
+                              {pos === "bottom"
+                                ? (t("bilingualPositionBottom") || "Dưới")
+                                : pos === "raised"
+                                  ? (t("bilingualPositionRaised") || "Nâng cao")
+                                  : (t("bilingualPositionTop") || "Trên")}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* 3c. AUDIO TRACKS SELECTION MENU */}
+          {menuView === "audio-tracks" && audioTracks && audioTracks.length > 0 && (
+            <div data-no-toggle className="flex flex-col min-h-0 flex-1">
+              <div className="shrink-0">
+                {renderHeader(t("playerSettings.audioTrack") || "Ngôn ngữ âm thanh")}
+              </div>
+              <div
+                className={`overflow-y-auto pr-1 player-scrollbar overscroll-contain flex-1 min-h-0 ${
+                  isCompact ? "space-y-1" : "space-y-1.5"
+                }`}
+                style={{ touchAction: 'pan-y', WebkitOverflowScrolling: 'touch' }}
+              >
+                {audioTracks.map((tr) => {
+                  const isSelected = currentAudioTrack === tr.id;
+                  return (
+                    <button
+                      key={tr.id}
+                      type="button"
+                      onClick={() => {
+                        onAudioTrackChange?.(tr.id);
+                        setMenuView("main");
+                      }}
+                      className={`w-full flex items-center justify-between rounded-lg transition-all cursor-pointer ${
+                        isCompact ? "px-2 py-1.5 text-[11px]" : "px-2.5 py-2 text-xs"
+                      } ${
+                        isSelected
+                          ? "bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 font-semibold"
+                          : "border border-white/5 bg-white/5 hover:bg-white/10 text-gray-200 font-medium"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 truncate">
+                        <span className="truncate">{tr.name}</span>
+                        {tr.lang && (
+                          <span className="rounded bg-white/10 px-1 py-0.2 text-[10px] uppercase text-gray-300 shrink-0">
+                            {tr.lang}
+                          </span>
+                        )}
+                      </div>
+                      {isSelected && (
+                        <svg className="w-4 h-4 text-cyan-400 shrink-0 ml-2" fill="none" stroke="currentColor" strokeWidth="2.5" viewBox="0 0 24 24">
+                          <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
+                        </svg>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -572,4 +895,4 @@ const PlayerSettings: React.FC<PlayerSettingsProps> = ({
 };
 
 PlayerSettings.displayName = "PlayerSettings";
-export default PlayerSettings;
+export default React.memo(PlayerSettings);

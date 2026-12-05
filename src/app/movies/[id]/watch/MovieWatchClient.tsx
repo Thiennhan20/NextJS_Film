@@ -95,6 +95,7 @@ export default function MovieWatchClient({ id }: MovieWatchClientProps) {
   const playerMovie = {
     id: media.id,
     title: media.title,
+    originalLanguage: media.originalLanguage || '',
     duration: media.duration,
     year: media.year,
     releaseDate: media.releaseDate,
@@ -111,6 +112,7 @@ export default function MovieWatchClient({ id }: MovieWatchClientProps) {
   const playerTVShow = {
     id: media.id,
     name: media.title,
+    originalLanguage: media.originalLanguage || '',
     duration: media.duration,
     year: media.year,
     firstAirDate: media.releaseDate,

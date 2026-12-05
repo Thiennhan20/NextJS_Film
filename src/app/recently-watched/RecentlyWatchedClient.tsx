@@ -10,7 +10,15 @@ import useAuthStore from '@/store/useAuthStore'
 import { useRecentlyWatchedStore } from '@/store/useRecentlyWatchedStore'
 import api from '@/lib/axios'
 import Link from 'next/link'
-import { useTranslations } from 'next-intl'
+import { useLocale, useTranslations } from 'next-intl'
+
+import {
+  buildContinueWatchingUrl,
+  collectLocalWatchProgressItems,
+  formatWatchProgressAudioLabel,
+  formatWatchProgressServerLabel,
+  removeLocalWatchProgressItem,
+} from '@/lib/bilingual'
 
 interface RecentlyWatchedItem {
   id: string
@@ -37,6 +45,7 @@ export default function RecentlyWatchedClient() {
   const [page, setPage] = useState(1)
   const router = useRouter()
   const t = useTranslations('RecentlyWatched')
+  const locale = useLocale()
   const observerRef = useRef<HTMLDivElement>(null)
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const userId = useAuthStore((s) => (s.user as any)?.id || (s.user as any)?._id)
@@ -58,10 +67,10 @@ export default function RecentlyWatchedClient() {
     const date = new Date(dateString)
     const now = new Date()
     const diffInHours = Math.floor((now.getTime() - date.getTime()) / (1000 * 60 * 60))
-    if (diffInHours < 1) return 'Just now'
-    if (diffInHours < 24) return `${diffInHours}h ago`
-    return `${Math.floor(diffInHours / 24)}d ago`
-  }, [])
+    if (diffInHours < 1) return t('justNow')
+    if (diffInHours < 24) return t('hoursAgo', { count: diffInHours })
+    return t('daysAgo', { count: Math.floor(diffInHours / 24) })
+  }, [t])
 
   // Fetch items from server (logged-in user) — true server-side pagination
   const fetchServerItems = useCallback(async (pageNum: number) => {
@@ -89,74 +98,7 @@ export default function RecentlyWatchedClient() {
 
   // Fetch items from localStorage (guest user)
   const fetchLocalItems = useCallback((pageNum: number) => {
-    const allItems: RecentlyWatchedItem[] = []
-    const allKeys = Object.keys(localStorage)
-
-    for (const key of allKeys) {
-      const isMovie = key.startsWith('movie-progress-')
-      const isTVShow = key.startsWith('tvshow-progress-')
-      if (!isMovie && !isTVShow) continue
-
-      const value = localStorage.getItem(key)
-      if (!value) continue
-
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      let progressData: any
-      try {
-        progressData = JSON.parse(value)
-      } catch {
-        continue
-      }
-
-      if (!progressData.currentTime || progressData.currentTime <= 0) continue
-
-      if (isMovie) {
-        const rawId = key.replace(/^movie-progress-/, '')
-        const id = rawId.replace(/-(vietsub|dubbed)$/i, '')
-        const detectedAudio = rawId.endsWith('-dubbed') ? 'dubbed' : 'vietsub'
-        const audio = progressData.audio || detectedAudio
-
-        allItems.push({
-          id,
-          server: progressData.server || 'server1',
-          audio: audio,
-          currentTime: progressData.currentTime,
-          duration: progressData.duration,
-          title: progressData.title,
-          poster: progressData.poster,
-          lastWatched: progressData.lastWatched || new Date().toISOString(),
-          isTVShow: false,
-          watchUrl: progressData.watchUrl || undefined,
-        })
-      } else if (isTVShow) {
-        const keyParts = key.replace(/^tvshow-progress-/, '').split('-')
-        if (keyParts.length < 3) continue
-        const [id, season, episode] = keyParts
-        const detectedAudio = keyParts[3] || 'vietsub'
-        const audio = progressData.audio || detectedAudio
-
-        allItems.push({
-          id,
-          server: progressData.server || 'server1',
-          audio: audio,
-          currentTime: progressData.currentTime,
-          duration: progressData.duration,
-          title: progressData.title,
-          poster: progressData.poster,
-          lastWatched: progressData.lastWatched || new Date().toISOString(),
-          isTVShow: true,
-          season: parseInt(season),
-          episode: parseInt(episode),
-          watchUrl: progressData.watchUrl || undefined,
-        })
-      }
-    }
-
-    // Sort by last watched
-    allItems.sort((a, b) =>
-      new Date(b.lastWatched || 0).getTime() - new Date(a.lastWatched || 0).getTime()
-    )
-
+    const allItems = collectLocalWatchProgressItems()
     const startIdx = (pageNum - 1) * ITEMS_PER_PAGE
     const endIdx = startIdx + ITEMS_PER_PAGE
     const pageItems = allItems.slice(startIdx, endIdx)
@@ -258,13 +200,7 @@ export default function RecentlyWatchedClient() {
 
   // Navigate to watch
   const handleContinue = useCallback((item: RecentlyWatchedItem) => {
-    if (item.isTVShow) {
-      const season = item.season || 1;
-      const episode = item.episode || 1;
-      router.push(`/tvshows/${item.id}/watch?season=${season}&episode=${episode}&server=${item.server || 'server1'}&audio=${item.audio || 'vietsub'}`)
-    } else {
-      router.push(`/movies/${item.id}/watch?server=${item.server || 'server1'}&audio=${item.audio || 'vietsub'}`)
-    }
+    router.push(buildContinueWatchingUrl(item))
   }, [router])
 
   // Remove item
@@ -292,14 +228,7 @@ export default function RecentlyWatchedClient() {
         console.error('Failed to delete:', error)
       }
     } else {
-      const keyWithAudio = item.isTVShow && item.season && item.episode
-        ? `tvshow-progress-${item.id}-${item.season}-${item.episode}-${item.audio}`
-        : `movie-progress-${item.id}-${item.audio}`
-      const keyFallback = item.isTVShow && item.season && item.episode
-        ? `tvshow-progress-${item.id}-${item.season}-${item.episode}`
-        : `movie-progress-${item.id}`
-      localStorage.removeItem(keyWithAudio)
-      localStorage.removeItem(keyFallback)
+      removeLocalWatchProgressItem(item)
     }
   }, [userId])
 
@@ -479,10 +408,10 @@ export default function RecentlyWatchedClient() {
 
                         <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
                           <span className="text-[10px] bg-gray-700/80 text-gray-300 px-1.5 py-0.5 rounded">
-                            {item.server}
+                            {formatWatchProgressServerLabel(item.server, locale)}
                           </span>
                           <span className="text-[10px] bg-gray-700/80 text-gray-300 px-1.5 py-0.5 rounded">
-                            {item.audio}
+                            {formatWatchProgressAudioLabel(item.audio, locale)}
                           </span>
                         </div>
                       </div>
