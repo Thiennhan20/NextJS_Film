@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { io, Socket } from 'socket.io-client';
 import { useTranslations } from 'next-intl';
+import type { RoomBilingualData } from '@/lib/bilingualStreaming';
 
 // ─── Types ──────────────────────────────────────────────────
 
@@ -18,7 +19,8 @@ export interface RoomStatus {
   stream_url: string;
   has_password?: boolean;
   pin?: string;
-  audio?: 'vietsub' | 'dubbed' | '';
+  audio?: 'vietsub' | 'dubbed' | 'bilingual' | '';
+  bilingual_data?: RoomBilingualData | null;
   content_type?: 'movie' | 'tvshow' | '';
   season?: number | null;
   current_episode?: number | null;
@@ -76,7 +78,19 @@ interface UseWatchPartySocketOptions {
   onPause?: (data: { position_sec: number }) => void;
   onSeek?: (data: { position_sec: number }) => void;
   onSyncToggle?: (data: { force_sync: boolean }) => void;
-  onChange?: (data: { stream_url: string; title: string; current_episode?: number | null }) => void;
+  onChange?: (data: {
+    stream_url: string;
+    title: string;
+    current_episode?: number | null;
+    bilingual_data?: RoomBilingualData | null;
+  }) => void;
+  onStreamRefreshed?: (data: {
+    stream_url: string;
+    bilingual_data?: RoomBilingualData | null;
+    same_cut?: boolean;
+    refreshed_at?: number;
+    reason?: string;
+  }) => void;
   onEpisodePlaylist?: (data: {
     content_type?: 'movie' | 'tvshow' | '';
     season?: number | null;
@@ -109,6 +123,7 @@ export function useWatchPartySocket({
   onSeek,
   onSyncToggle,
   onChange,
+  onStreamRefreshed,
   onEpisodePlaylist,
   onUserJoined,
   onUserLeft,
@@ -132,7 +147,7 @@ export function useWatchPartySocket({
   // Store latest callbacks in refs to avoid reconnection on callback changes
   const callbacksRef = useRef({
     onRoomStatus, onPlay, onPause, onSeek, onSyncToggle,
-    onChange, onEpisodePlaylist, onUserJoined, onUserLeft, onKick, onRoomClosed,
+    onChange, onStreamRefreshed, onEpisodePlaylist, onUserJoined, onUserLeft, onKick, onRoomClosed,
     onRoomExpired, onChat, onEmojiReaction, onSyncPosition,
     onHostBuffering, onHostBufferEnd, onError,
     onPasswordRequired, onInvalidPassword,
@@ -141,7 +156,7 @@ export function useWatchPartySocket({
   useEffect(() => {
     callbacksRef.current = {
       onRoomStatus, onPlay, onPause, onSeek, onSyncToggle,
-      onChange, onEpisodePlaylist, onUserJoined, onUserLeft, onKick, onRoomClosed,
+      onChange, onStreamRefreshed, onEpisodePlaylist, onUserJoined, onUserLeft, onKick, onRoomClosed,
       onRoomExpired, onChat, onEmojiReaction, onSyncPosition,
       onHostBuffering, onHostBufferEnd, onError,
       onPasswordRequired, onInvalidPassword,
@@ -217,8 +232,23 @@ export function useWatchPartySocket({
       callbacksRef.current.onSyncToggle?.(data);
     });
 
-    socket.on('CHANGE', (data: { stream_url: string; title: string; current_episode?: number | null }) => {
+    socket.on('CHANGE', (data: {
+      stream_url: string;
+      title: string;
+      current_episode?: number | null;
+      bilingual_data?: RoomBilingualData | null;
+    }) => {
       callbacksRef.current.onChange?.(data);
+    });
+
+    socket.on('STREAM_REFRESHED', (data: {
+      stream_url: string;
+      bilingual_data?: RoomBilingualData | null;
+      same_cut?: boolean;
+      refreshed_at?: number;
+      reason?: string;
+    }) => {
+      callbacksRef.current.onStreamRefreshed?.(data);
     });
 
     socket.on('EPISODE_PLAYLIST', (data: {
@@ -315,11 +345,24 @@ export function useWatchPartySocket({
     socketRef.current?.emit('SYNC_TOGGLE', { force_sync: forceSync });
   }, []);
 
-  const emitChange = useCallback((streamUrl: string, title: string, currentEpisode?: number | null) => {
+  const emitChange = useCallback((
+    streamUrl: string,
+    title: string,
+    currentEpisode?: number | null,
+    bilingualData?: RoomBilingualData | null
+  ) => {
     socketRef.current?.emit('CHANGE', {
       stream_url: streamUrl,
       title,
       current_episode: currentEpisode || null,
+      ...(bilingualData !== undefined ? { bilingual_data: bilingualData } : {}),
+    });
+  }, []);
+
+  const emitRefreshStream = useCallback((opts?: { reason?: string; force_different_provider?: boolean }) => {
+    socketRef.current?.emit('REFRESH_STREAM', {
+      reason: opts?.reason || 'client_refresh',
+      force_different_provider: Boolean(opts?.force_different_provider),
     });
   }, []);
 
@@ -359,6 +402,7 @@ export function useWatchPartySocket({
     emitSeek,
     emitSyncToggle,
     emitChange,
+    emitRefreshStream,
     emitKick,
     emitChat,
     emitEmoji,

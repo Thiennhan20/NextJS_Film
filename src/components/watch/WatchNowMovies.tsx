@@ -35,6 +35,10 @@ import {
   type SavedBilingualMeta,
   type WatchServerKey,
 } from '@/lib/bilingual'
+import {
+  buildRoomBilingualDataFromSlot,
+  saveBilingualLobbyPayload,
+} from '@/lib/bilingualStreaming'
 import { SignalIcon as Radio, ArrowPathIcon as Loader2, ServerIcon, InformationCircleIcon } from '@heroicons/react/24/outline'
 import { useTranslations } from 'next-intl'
 import api from '@/lib/axios'
@@ -612,16 +616,30 @@ export default function WatchNowMovies({ movie }: WatchNowMoviesProps) {
     };
   }, [audioVideoElement, selectedServer, isBilingualMode]);
 
+  const canStreamBilingual =
+    isBilingualMode &&
+    bilingual.status === 'ready' &&
+    Boolean(activeBilingualSlot?.available && activeBilingualSlot.playableUrl);
+  const canStreamCurrentSource =
+    (selectedServer === 'server1' && Boolean(effectiveStreamUrl)) || canStreamBilingual;
+
   // Handler cho nút Stream: Chuyển hướng trực tiếp sang Sảnh để tạo phòng
   const handleStreamClick = async () => {
     if (!isAuthenticated) {
       setStreamPopup({ type: 'auth' });
       return;
     }
-    if (!effectiveStreamUrl) return;
+
+    const isStreamingBilingual = canStreamBilingual && Boolean(activeBilingualSlot);
+    const targetStreamUrl = isStreamingBilingual
+      ? activeBilingualSlot?.playableUrl || ''
+      : effectiveStreamUrl;
+    if (!targetStreamUrl) return;
 
     // Determine effective audio for streaming
-    const streamAudio = selectedAudio || (movieLinks.vietsub ? 'vietsub' : movieLinks.dubbed ? 'dubbed' : '');
+    const streamAudio = isStreamingBilingual
+      ? 'bilingual'
+      : selectedAudio || (movieLinks.vietsub ? 'vietsub' : movieLinks.dubbed ? 'dubbed' : '');
 
     // Check for duplicate room first
     setIsCheckingStream(true);
@@ -640,13 +658,25 @@ export default function WatchNowMovies({ movie }: WatchNowMoviesProps) {
 
     // Kéo thẳng qua trang Sảnh với thông tin phim đã nạp sẵn
     const params = new URLSearchParams({
-      streamUrl: effectiveStreamUrl,
+      streamUrl: targetStreamUrl,
       title: movie.title,
       movieId: String(movie.id),
       poster: movie.poster || '',
       type: 'movie',
       audio: streamAudio,
     });
+
+    if (isStreamingBilingual && activeBilingualSlot) {
+      const bilingualData = buildRoomBilingualDataFromSlot(activeBilingualSlot, movie.originalLanguage);
+      const bilingualKey = saveBilingualLobbyPayload({
+        bilingualData,
+        movieId: String(movie.id),
+      });
+      if (bilingualKey) {
+        params.set('bilingualKey', bilingualKey);
+      }
+    }
+
     router.push(`/streaming-lobby?${params.toString()}`);
   };
 
@@ -708,8 +738,8 @@ export default function WatchNowMovies({ movie }: WatchNowMoviesProps) {
             </div>
 
             <div className="flex items-center gap-2">
-              {/* Stream Button — chỉ hiện khi Server 1 đã load xong m3u8 */}
-              {selectedServer === 'server1' && effectiveStreamUrl && (
+              {/* Stream Button — hiện khi Server 1 hoặc Song ngữ đã sẵn sàng */}
+              {canStreamCurrentSource && (
                 <div className="relative" ref={streamBtnRef}>
                   <button
                     onClick={handleStreamClick}

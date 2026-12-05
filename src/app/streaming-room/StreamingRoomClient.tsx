@@ -7,13 +7,33 @@ import Image from 'next/image';
 import {
   ClipboardDocumentIcon as Copy, CheckIcon as Check, ArrowLeftIcon as ArrowLeft, UsersIcon as Users, HashtagIcon as Hash,
   StarIcon as Crown, LockClosedIcon as Lock, LockOpenIcon as Unlock, ArrowRightOnRectangleIcon as LogOut, SignalIcon as Radio, ClockIcon as Clock, ExclamationTriangleIcon as AlertTriangle, ShareIcon as Share2, ChevronDownIcon as ChevronDown,
-  EyeIcon, EyeSlashIcon, UserMinusIcon as UserMinus, PlusIcon as Plus
+  EyeIcon, EyeSlashIcon, UserMinusIcon as UserMinus, PlusIcon as Plus, ArrowPathIcon as RefreshCw
 } from '@heroicons/react/24/outline';
 import InviteFriendsModal from '@/components/streaming/InviteFriendsModal';
 import ConfirmDialog from '@/components/common/ConfirmDialog';
 import useAuthStore from '@/store/useAuthStore';
 import EnhancedMoviePlayer from '@/components/common/video-player/EnhancedMoviePlayer';
+import { LiveBilingualSubtitleOverlay } from '@/components/watch/BilingualSubtitleOverlay';
+import { isAppleTouchDevice } from '@/components/common/video-player/fullscreenUtils';
 import { prepareHlsPlayerSource } from '@/lib/hlsProxy';
+import {
+  getBilingualApiBaseUrl,
+  type BilingualResolveResponse,
+  type BilingualSubDisplayMode,
+  type BilingualSubPosition,
+  type BilingualSubtitleSettings,
+} from '@/lib/bilingual';
+import { buildNativeBilingualCues } from '@/lib/vttBilingual';
+import { useBilingualPlayback } from '@/hooks/useBilingualPlayback';
+import { getFirstAvailableBilingualSlot } from '@/hooks/useBilingualSources';
+import {
+  buildRoomBilingualDataFromSlot,
+  buildRoomPlayerKey,
+  computeProactiveRefreshDelayMs,
+  isBilingualStreamAudio,
+  mergeRefreshedBilingualData,
+  type RoomBilingualData,
+} from '@/lib/bilingualStreaming';
 import { useWatchPartySocket, type RoomStatus, type ChatMessage, type EpisodePlaylistItem } from '@/hooks/useWatchPartySocket';
 import { RoomChatInput } from '@/components/streaming/RoomChatInput';
 import { RoomFloatingEmojis, type RoomFloatingEmojisRef } from '@/components/streaming/RoomFloatingEmojis';
@@ -80,6 +100,7 @@ function StreamingRoomContent() {
   const playlistKeyFromParams = searchParams.get('playlistKey') || '';
   const movieIdFromParams = searchParams.get('movieId') || searchParams.get('movie_id') || '';
   const typeFromParams = (searchParams.get('type') || searchParams.get('contentType') || searchParams.get('content_type') || '') as RoomStatus['content_type'];
+  const audioFromParams = searchParams.get('audio') || '';
   const t = useTranslations('StreamingRoom');
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -91,7 +112,25 @@ function StreamingRoomContent() {
   const [streamUrl, setStreamUrl] = useState(streamUrlFromParams);
   const [roomTitle, setRoomTitle] = useState(titleFromParams);
   const [roomMovieId, setRoomMovieId] = useState<string>(movieIdFromParams);
-  const preparedStreamSource = useMemo(() => prepareHlsPlayerSource(streamUrl), [streamUrl]);
+  const [roomAudio, setRoomAudio] = useState<'vietsub' | 'dubbed' | 'bilingual' | ''>(() =>
+    isBilingualStreamAudio(audioFromParams)
+      ? 'bilingual'
+      : audioFromParams === 'vietsub' || audioFromParams === 'dubbed'
+        ? audioFromParams
+        : ''
+  );
+  const [bilingualData, setBilingualData] = useState<RoomBilingualData | null>(null);
+  const isBilingualRoom = roomAudio === 'bilingual';
+  const preparedStreamSource = useMemo(() => {
+    if (isBilingualRoom || /\/api\/bilingual\/(?:hls-proxy|session\/)/i.test(streamUrl)) {
+      return {
+        src: streamUrl,
+        watchUrl: streamUrl,
+        cleanHlsInBrowser: false,
+      };
+    }
+    return prepareHlsPlayerSource(streamUrl);
+  }, [isBilingualRoom, streamUrl]);
   const [isHost, setIsHost] = useState(false);
   const [memberCount, setMemberCount] = useState(0);
   const [forceSync, setForceSync] = useState(true);
@@ -113,12 +152,21 @@ function StreamingRoomContent() {
   const [showMembers, setShowMembers] = useState(false);
   const [showInviteModal, setShowInviteModal] = useState(false);
   const [kickTargetUser, setKickTargetUser] = useState<{ user_id: string; username: string } | null>(null);
-  const [roomAudio, setRoomAudio] = useState<'vietsub' | 'dubbed' | ''>('');
   const [roomContentType, setRoomContentType] = useState<RoomStatus['content_type']>(typeFromParams || '');
   const [roomSeason, setRoomSeason] = useState<number | null>(null);
   const [currentEpisode, setCurrentEpisode] = useState<number | null>(null);
   const [episodePlaylist, setEpisodePlaylist] = useState<EpisodePlaylistItem[]>([]);
   const [changingEpisode, setChangingEpisode] = useState<number | null>(null);
+  const [isManualRefreshing, setIsManualRefreshing] = useState(false);
+  const [subMode, setSubMode] = useState<BilingualSubDisplayMode>('both');
+  const [subPosition, setSubPosition] = useState<BilingualSubPosition>(() => {
+    if (typeof window !== 'undefined') {
+      const savedPos = localStorage.getItem('bilingual_sub_position');
+      if (savedPos === 'bottom' || savedPos === 'raised' || savedPos === 'top') return savedPos;
+    }
+    return 'bottom';
+  });
+  const [isIosClient, setIsIosClient] = useState(false);
 
   // Password & Unlock States
   const pwdFromParams = searchParams.get('pwd') || '';
@@ -211,6 +259,11 @@ function StreamingRoomContent() {
   }, [roomContentType, roomSeason, currentEpisode, episodePlaylist.length, roomTitle]);
 
   const videoRef = useRef<HTMLVideoElement>(null);
+  const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(null);
+  const handleVideoRef = useCallback((node: HTMLVideoElement | null) => {
+    videoRef.current = node;
+    setVideoEl(node);
+  }, []);
   const syncLockRef = useRef(false); // Prevents feedback loops
   const syncPositionIntervalRef = useRef<NodeJS.Timeout | null>(null);
   const playerContainerRef = useRef<HTMLDivElement>(null);
@@ -218,6 +271,13 @@ function StreamingRoomContent() {
   const hostPausePositionRef = useRef<number | null>(null);
   const showChatRef = useRef(showChat);
   const playlistBackfillRef = useRef(false);
+  const tmdbSeasonBackfillRef = useRef('');
+  const lastExpiredReportRef = useRef(0);
+  const pendingRefreshResumeRef = useRef<{ pos: number; wasPlaying: boolean } | null>(null);
+
+  useEffect(() => {
+    setIsIosClient(isAppleTouchDevice(navigator));
+  }, []);
 
   // Generate deterministic gradient color for user avatar
   const getAvatarGradient = (id: string) => {
@@ -286,10 +346,13 @@ function StreamingRoomContent() {
     if (metadata.stream_url) {
       setStreamUrl(metadata.stream_url);
     }
-    if (metadata.audio === 'vietsub' || metadata.audio === 'dubbed') {
+    if (metadata.audio === 'vietsub' || metadata.audio === 'dubbed' || metadata.audio === 'bilingual') {
       setRoomAudio(metadata.audio);
     } else if (metadata.audio === '') {
       setRoomAudio('');
+    }
+    if (metadata.bilingual_data !== undefined) {
+      setBilingualData(metadata.bilingual_data || null);
     }
     if (metadata.content_type) {
       setRoomContentType(metadata.content_type);
@@ -325,6 +388,7 @@ function StreamingRoomContent() {
     emitHostBuffering,
     emitHostBufferEnd,
     emitChange,
+    emitRefreshStream,
     emitKick,
     emitLeaveRoom,
   } = useWatchPartySocket({
@@ -460,8 +524,11 @@ function StreamingRoomContent() {
       }]);
     },
 
-    onChange: ({ stream_url, title, current_episode }) => {
+    onChange: ({ stream_url, title, current_episode, bilingual_data }) => {
       setStreamUrl(stream_url);
+      if (bilingual_data !== undefined) {
+        setBilingualData(bilingual_data || null);
+      }
       if (title) setRoomTitle(title);
       if (current_episode) setCurrentEpisode(current_episode);
       setChangingEpisode(null);
@@ -473,11 +540,35 @@ function StreamingRoomContent() {
         ...prev,
         title: title || prev.title,
         stream_url,
+        ...(bilingual_data !== undefined ? { bilingual_data } : {}),
         current_episode: current_episode || prev.current_episode,
         position_sec: 0,
         status: 'WAITING',
       } : prev);
       showNotification(`🎬 ${current_episode ? t('episodeChanged', { episode: current_episode }) : t('streamChanged')}`);
+    },
+
+    onStreamRefreshed: ({ stream_url, bilingual_data, same_cut, reason }) => {
+      const sameCut = Boolean(same_cut);
+      if (!sameCut && videoRef.current) {
+        pendingRefreshResumeRef.current = {
+          pos: videoRef.current.currentTime || 0,
+          wasPlaying: !videoRef.current.paused && !videoRef.current.ended,
+        };
+      }
+      syncLockRef.current = true;
+      setTimeout(() => { syncLockRef.current = false; }, 1500);
+      setStreamUrl(stream_url);
+      setBilingualData((prev) => mergeRefreshedBilingualData(prev, bilingual_data, sameCut));
+      setIsManualRefreshing(false);
+      setRoomStatus(prev => prev ? {
+        ...prev,
+        stream_url,
+        ...(bilingual_data !== undefined ? { bilingual_data } : {}),
+      } : prev);
+      if (reason === 'host_manual') {
+        showNotification(`🔄 ${t('sourceRefreshedNotice')}`);
+      }
     },
 
     onEpisodePlaylist: (metadata) => {
@@ -830,10 +921,247 @@ function StreamingRoomContent() {
     };
   }, [applyRoomMetadata, isAuthenticated, roomId]);
 
+  // ─── Bilingual Subtitles & Silent Token Renewal ───────────
+
+  const viCandidates = useMemo(
+    () => (isBilingualRoom && bilingualData?.viCandidates ? bilingualData.viCandidates : []),
+    [isBilingualRoom, bilingualData?.viCandidates]
+  );
+  const enCandidates = useMemo(
+    () => (isBilingualRoom && bilingualData?.enCandidates ? bilingualData.enCandidates : []),
+    [isBilingualRoom, bilingualData?.enCandidates]
+  );
+  const bilingualSourceKey = `${roomMovieId || 'room'}:${roomSeason || 0}:${currentEpisode || 0}:${bilingualData?.cutKey || 'default'}`;
+
+  useEffect(() => {
+    if (!isBilingualRoom || (!viCandidates.length && !enCandidates.length)) return;
+    setSubMode((prev) => {
+      if (prev === 'off') return 'off';
+      const hasVi = viCandidates.length > 0;
+      const hasEn = enCandidates.length > 0;
+      if (prev === 'both' && (!hasVi || !hasEn)) {
+        return hasEn ? 'en' : hasVi ? 'vi' : 'off';
+      }
+      if (prev === 'vi' && !hasVi) return hasEn ? 'en' : 'off';
+      if (prev === 'en' && !hasEn) return hasVi ? 'vi' : 'off';
+      return prev;
+    });
+  }, [isBilingualRoom, viCandidates.length, enCandidates.length]);
+
+  const bilingualPlayback = useBilingualPlayback({
+    videoEl,
+    isActive: isBilingualRoom && Boolean(streamUrl),
+    sourceKey: bilingualSourceKey,
+    viCandidates,
+    enCandidates,
+    subMode,
+  });
+
+  const handleSubPositionChange = useCallback((nextPos: BilingualSubPosition) => {
+    setSubPosition(nextPos);
+    try {
+      localStorage.setItem('bilingual_sub_position', nextPos);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const bilingualSubtitleSettings: BilingualSubtitleSettings | undefined = useMemo(() => {
+    if (!isBilingualRoom) return undefined;
+    return {
+      visible: subMode !== 'off',
+      canToggleStackOrder: subMode === 'both',
+      subMode,
+      onSubModeChange: setSubMode,
+      stackOrder: bilingualPlayback.stackOrder,
+      onToggleStackOrder: bilingualPlayback.toggleStackOrder,
+      syncTarget: bilingualPlayback.syncTarget,
+      onSyncTargetChange: bilingualPlayback.setSyncTarget,
+      displayedOffsetSec: bilingualPlayback.displayedOffsetSec,
+      onNudgeOffset: bilingualPlayback.nudgeOffset,
+      onResetOffset: bilingualPlayback.resetOffset,
+      viLoadedCount: bilingualPlayback.viLoadedCount,
+      enLoadedCount: bilingualPlayback.enLoadedCount,
+      viCandidates,
+      enCandidates,
+      activeViIdx: bilingualPlayback.activeViIdx,
+      activeEnIdx: bilingualPlayback.activeEnIdx,
+      onSelectViTrack: bilingualPlayback.setSelectedViIdx,
+      onSelectEnTrack: bilingualPlayback.setSelectedEnIdx,
+      viOffsetSec: bilingualPlayback.viOffsetSec,
+      enOffsetSec: bilingualPlayback.enOffsetSec,
+      position: subPosition,
+      onPositionChange: handleSubPositionChange,
+    };
+  }, [
+    isBilingualRoom,
+    subMode,
+    bilingualPlayback.stackOrder,
+    bilingualPlayback.toggleStackOrder,
+    bilingualPlayback.syncTarget,
+    bilingualPlayback.setSyncTarget,
+    bilingualPlayback.displayedOffsetSec,
+    bilingualPlayback.nudgeOffset,
+    bilingualPlayback.resetOffset,
+    bilingualPlayback.viLoadedCount,
+    bilingualPlayback.enLoadedCount,
+    viCandidates,
+    enCandidates,
+    bilingualPlayback.activeViIdx,
+    bilingualPlayback.activeEnIdx,
+    bilingualPlayback.setSelectedViIdx,
+    bilingualPlayback.setSelectedEnIdx,
+    bilingualPlayback.viOffsetSec,
+    bilingualPlayback.enOffsetSec,
+    subPosition,
+    handleSubPositionChange,
+  ]);
+
+  const nativeBilingualCues = useMemo(() => {
+    if (!isBilingualRoom || !isIosClient) return undefined;
+    return buildNativeBilingualCues({
+      mode: subMode,
+      order: bilingualPlayback.stackOrder,
+      alignedSegments: bilingualPlayback.alignedSegments,
+      viCues: bilingualPlayback.viCues,
+      enCues: bilingualPlayback.enCues,
+      viOffsetSec: bilingualPlayback.viOffsetSec,
+      enOffsetSec: bilingualPlayback.enOffsetSec,
+    });
+  }, [
+    isBilingualRoom,
+    isIosClient,
+    subMode,
+    bilingualPlayback.stackOrder,
+    bilingualPlayback.alignedSegments,
+    bilingualPlayback.viCues,
+    bilingualPlayback.enCues,
+    bilingualPlayback.viOffsetSec,
+    bilingualPlayback.enOffsetSec,
+  ]);
+
+  const subtitleOverlayNode = useMemo(() => {
+    if (!isBilingualRoom || subMode === 'off') return undefined;
+    return (
+      <LiveBilingualSubtitleOverlay
+        subscribe={bilingualPlayback.subscribeActiveTexts}
+        getSnapshot={bilingualPlayback.getActiveTextsSnapshot}
+        stackOrder={bilingualPlayback.stackOrder}
+        mode={subMode}
+      />
+    );
+  }, [
+    isBilingualRoom,
+    subMode,
+    bilingualPlayback.subscribeActiveTexts,
+    bilingualPlayback.getActiveTextsSnapshot,
+    bilingualPlayback.stackOrder,
+  ]);
+
+  const playerKey = useMemo(
+    () =>
+      buildRoomPlayerKey({
+        isBilingualRoom,
+        movieId: roomMovieId,
+        season: roomSeason,
+        episode: currentEpisode,
+        cutKey: bilingualData?.cutKey,
+        fallbackUrl: preparedStreamSource.watchUrl || streamUrl,
+      }),
+    [
+      isBilingualRoom,
+      roomMovieId,
+      roomSeason,
+      currentEpisode,
+      bilingualData?.cutKey,
+      preparedStreamSource.watchUrl,
+      streamUrl,
+    ]
+  );
+
+  // Restore time & play state if cross-provider fallback remounted the player
+  useEffect(() => {
+    const pending = pendingRefreshResumeRef.current;
+    if (!pending || !videoEl) return;
+    pendingRefreshResumeRef.current = null;
+    const timer = setTimeout(() => {
+      syncLockRef.current = true;
+      if (pending.pos > 0) {
+        videoEl.currentTime = pending.pos;
+      }
+      if (pending.wasPlaying) {
+        videoEl.play().catch(() => {});
+      }
+      setTimeout(() => { syncLockRef.current = false; }, 600);
+    }, 500);
+    return () => clearTimeout(timer);
+  }, [playerKey, videoEl]);
+
+  // Layer 1 (Proactive): Host silently renews expiring provider tokens 4 minutes early
+  useEffect(() => {
+    if (!isHost || !isBilingualRoom || !isConnected) return;
+    const delayMs = computeProactiveRefreshDelayMs(
+      bilingualData?.expiresAt || bilingualData?.bilingualMeta?.expiresAt
+    );
+    if (delayMs === null) return;
+    const timer = setTimeout(() => {
+      emitRefreshStream({ reason: 'proactive_expiry' });
+    }, delayMs);
+    return () => clearTimeout(timer);
+  }, [
+    isHost,
+    isBilingualRoom,
+    isConnected,
+    bilingualData?.expiresAt,
+    bilingualData?.bilingualMeta?.expiresAt,
+    emitRefreshStream,
+  ]);
+
+  // Layer 1 (Reactive): Any member notifies room on HTTP 401/403/410 token failure
+  const handleStreamExpired = useCallback(() => {
+    if (!isBilingualRoom) return;
+    const now = Date.now();
+    if (now - lastExpiredReportRef.current < 10_000) return;
+    lastExpiredReportRef.current = now;
+    emitRefreshStream({ reason: 'segment_expired' });
+  }, [isBilingualRoom, emitRefreshStream]);
+
+  // Auto-populate TMDB episode metadata when Host enters a bilingual TV Show room from Saved/Quick Pick
+  useEffect(() => {
+    if (!isHost || !isBilingualRoom || !isTVShow || episodePlaylist.length > 0) return;
+    const cleanId = String(roomMovieId || '').trim();
+    if (!/^\d+$/.test(cleanId)) return;
+    const seasonNum = Math.max(1, Number(roomSeason) || 1);
+    const scope = `${cleanId}:${seasonNum}`;
+    if (tmdbSeasonBackfillRef.current === scope) return;
+    tmdbSeasonBackfillRef.current = scope;
+
+    fetch(`/api/tmdb-proxy?endpoint=${encodeURIComponent(`/tv/${cleanId}/season/${seasonNum}`)}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        const eps = Array.isArray(data?.episodes) ? data.episodes : [];
+        if (eps.length > 0) {
+          setEpisodePlaylist(
+            eps.map((ep: { id?: number; name?: string; episode_number: number; season_number?: number; still_path?: string; air_date?: string }) => ({
+              id: ep.id !== undefined ? String(ep.id) : '',
+              name: ep.name || '',
+              episode_number: ep.episode_number,
+              season_number: ep.season_number || seasonNum,
+              still_path: ep.still_path || '',
+              air_date: ep.air_date || '',
+            }))
+          );
+        }
+      })
+      .catch(() => {
+        tmdbSeasonBackfillRef.current = '';
+      });
+  }, [isHost, isBilingualRoom, isTVShow, episodePlaylist.length, roomMovieId, roomSeason]);
+
   // ─── Video event handlers (host broadcasts) ─────────────
 
   useEffect(() => {
-    const video = videoRef.current;
+    const video = videoEl || videoRef.current;
     if (!video || !isHost) return;
 
     const handlePlay = () => {
@@ -872,11 +1200,11 @@ function StreamingRoomContent() {
       video.removeEventListener('waiting', handleWaiting);
       video.removeEventListener('canplay', handleCanPlay);
     };
-  }, [isHost, emitPlay, emitPause, emitSeek, emitHostBuffering, emitHostBufferEnd]);
+  }, [isHost, videoEl, emitPlay, emitPause, emitSeek, emitHostBuffering, emitHostBufferEnd]);
 
   // Viewer: enforce host pause position limit
   useEffect(() => {
-    const video = videoRef.current;
+    const video = videoEl || videoRef.current;
     if (!video || isHost) return;
 
     const handleTimeUpdate = () => {
@@ -895,7 +1223,7 @@ function StreamingRoomContent() {
 
     video.addEventListener('timeupdate', handleTimeUpdate);
     return () => video.removeEventListener('timeupdate', handleTimeUpdate);
-  }, [isHost, roomStatus?.status]);
+  }, [isHost, videoEl, roomStatus?.status]);
 
   // Auto-scroll chat (only scroll chat container, not the page)
   const chatScrollRef = useRef<HTMLDivElement>(null);
@@ -1058,9 +1386,63 @@ function StreamingRoomContent() {
     emitSyncToggle(!forceSync);
   };
 
-  const handleEpisodeSelect = (episode: EpisodePlaylistItem) => {
+  const handleEpisodeSelect = async (episode: EpisodePlaylistItem) => {
     if (!isHost) return;
     if (changingEpisode || currentEpisode === episode.episode_number) return;
+
+    if (isBilingualRoom) {
+      const cleanMovieId = String(roomMovieId || '').trim();
+      if (!/^\d+$/.test(cleanMovieId)) {
+        showNotification(`⚠️ ${t('episodeSourceUnavailable')}`);
+        return;
+      }
+
+      setChangingEpisode(episode.episode_number);
+      try {
+        const seasonNum = Math.max(1, Number(episode.season_number || roomSeason) || 1);
+        const qs = new URLSearchParams({
+          type: 'tv',
+          tmdbId: cleanMovieId,
+          season: String(seasonNum),
+          episode: String(episode.episode_number),
+        }).toString();
+        const res = await fetch(`${getBilingualApiBaseUrl()}/bilingual/resolve?${qs}`, { cache: 'no-store' });
+        if (!res.ok) {
+          showNotification(`⚠️ ${t('episodeSourceUnavailable')}`);
+          setChangingEpisode(null);
+          return;
+        }
+        const resolved = (await res.json()) as BilingualResolveResponse;
+        const slot = getFirstAvailableBilingualSlot(resolved);
+        if (!slot || !slot.playableUrl) {
+          showNotification(`⚠️ ${t('episodeSourceUnavailable')}`);
+          setChangingEpisode(null);
+          return;
+        }
+
+        const nextBilingualData = buildRoomBilingualDataFromSlot(slot, resolved.originalLanguage);
+        setHostHasPlayed(false);
+        setWaitingForHost(false);
+        setWaitReason(null);
+        hostPausePositionRef.current = null;
+
+        if (videoRef.current) {
+          syncLockRef.current = true;
+          videoRef.current.pause();
+          videoRef.current.currentTime = 0;
+          setTimeout(() => { syncLockRef.current = false; }, 500);
+        }
+
+        emitChange(slot.playableUrl, getEpisodeRoomTitle(episode), episode.episode_number, nextBilingualData);
+        setTimeout(() => {
+          setChangingEpisode(prev => prev === episode.episode_number ? null : prev);
+        }, 3000);
+      } catch {
+        showNotification(`⚠️ ${t('episodeSourceUnavailable')}`);
+        setChangingEpisode(null);
+      }
+      return;
+    }
 
     const nextStreamUrl = getEpisodeSource(episode);
     if (!nextStreamUrl) {
@@ -1338,6 +1720,24 @@ function StreamingRoomContent() {
                 <span className="hidden sm:inline">{copied ? t('copied') : t('share')}</span>
               </button>
 
+              {/* Host Manual Bilingual Source Switch */}
+              {isHost && isBilingualRoom && (
+                <button
+                  type="button"
+                  disabled={isManualRefreshing}
+                  onClick={() => {
+                    setIsManualRefreshing(true);
+                    emitRefreshStream({ reason: 'host_manual', force_different_provider: true });
+                    setTimeout(() => setIsManualRefreshing(false), 6000);
+                  }}
+                  title={isManualRefreshing ? t('refreshingBilingualSource') : t('refreshBilingualSource')}
+                  className="flex items-center gap-1.5 p-1.5 sm:px-2.5 sm:py-1 rounded-lg text-xs border bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300 border-cyan-500/30 transition-all shrink-0 active:scale-95 font-medium disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${isManualRefreshing ? 'animate-spin' : ''}`} />
+                  <span className="hidden md:inline">{isManualRefreshing ? t('refreshingBilingualSource') : t('refreshBilingualSource')}</span>
+                </button>
+              )}
+
               {/* Host Playback Sync Toggle */}
               {isHost && (
                 <button
@@ -1437,6 +1837,11 @@ function StreamingRoomContent() {
           <div className="flex items-center gap-2 min-w-0">
             <Radio className="h-4 w-4 text-yellow-400 shrink-0" />
             <h1 className="text-sm sm:text-base font-semibold truncate">{roomTitle || t('watchParty')}</h1>
+            {isBilingualRoom && (
+              <span className="shrink-0 px-2 py-0.5 text-[10px] font-bold rounded-full bg-gradient-to-r from-cyan-500 to-emerald-500 text-black uppercase">
+                {t('bilingualBadge')}
+              </span>
+            )}
             {roomStatus && (
               <span className={`shrink-0 px-2 py-0.5 text-[10px] font-bold rounded-full ${
                 roomStatus.status === 'PLAYING' ? 'bg-green-500/20 text-green-400' :
@@ -1468,12 +1873,13 @@ function StreamingRoomContent() {
             }`}>
               {streamUrl ? (
                 <EnhancedMoviePlayer
-                  ref={videoRef}
-                  key={preparedStreamSource.watchUrl || streamUrl}
+                  ref={handleVideoRef}
+                  key={playerKey}
                   src={preparedStreamSource.src}
                   autoPlay={false}
                   title={roomTitle}
                   userId={userId}
+                  audio={isBilingualRoom ? 'bilingual' : roomAudio}
                   watchUrl={preparedStreamSource.watchUrl}
                   cleanHlsInBrowser={preparedStreamSource.cleanHlsInBrowser}
                   viewerMode={!isHost && forceSync}
@@ -1487,6 +1893,14 @@ function StreamingRoomContent() {
                   showPlaylist={showPlaylist}
                   isStreamingRoom={true}
                   fullscreenTarget={playerContainerRef as React.RefObject<HTMLDivElement>}
+                  subtitleOverlay={subtitleOverlayNode}
+                  disableNativeSubtitles={isBilingualRoom}
+                  nativeBilingualCues={nativeBilingualCues}
+                  bilingualSubtitleSettings={bilingualSubtitleSettings}
+                  subMode={isBilingualRoom ? subMode : undefined}
+                  originalLanguage={bilingualData?.originalLanguage}
+                  onStreamExpired={isBilingualRoom ? handleStreamExpired : undefined}
+                  preservePlayStateOnSrcChange={isBilingualRoom}
                 />
               ) : (
                 <div className="flex items-center justify-center h-full min-h-[200px]">
@@ -1685,7 +2099,7 @@ function StreamingRoomContent() {
                 ) : (
                   episodePlaylist.map((episode) => {
                     const isActiveEpisode = currentEpisode === episode.episode_number;
-                    const hasEpisodeSource = !!getEpisodeSource(episode);
+                    const hasEpisodeSource = isBilingualRoom ? /^\d+$/.test(String(roomMovieId || '')) : !!getEpisodeSource(episode);
                     const isChangingThisEpisode = changingEpisode === episode.episode_number;
 
                     return (
@@ -1740,7 +2154,7 @@ function StreamingRoomContent() {
               <div className="flex gap-2 overflow-x-auto pb-1 chat-scrollbar">
                 {episodePlaylist.map((episode) => {
                   const isActiveEpisode = currentEpisode === episode.episode_number;
-                  const hasEpisodeSource = !!getEpisodeSource(episode);
+                  const hasEpisodeSource = isBilingualRoom ? /^\d+$/.test(String(roomMovieId || '')) : !!getEpisodeSource(episode);
                   const isChangingThisEpisode = changingEpisode === episode.episode_number;
 
                   return (

@@ -35,6 +35,10 @@ import {
   type SavedBilingualMeta,
   type WatchServerKey,
 } from '@/lib/bilingual'
+import {
+  buildRoomBilingualDataFromSlot,
+  saveBilingualLobbyPayload,
+} from '@/lib/bilingualStreaming'
 import { SignalIcon as Radio, ForwardIcon as SkipForward, ArrowPathIcon as Loader2, ServerIcon, InformationCircleIcon } from '@heroicons/react/24/outline'
 import { useTranslations } from 'next-intl'
 import api from '@/lib/axios'
@@ -81,7 +85,7 @@ export default function WatchNowTVShows({
   tvShow,
   selectedSeason,
   selectedEpisode,
-  episodes: _episodes
+  episodes
 }: WatchNowTVShowsProps) {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const userId = useAuthStore((s) => (s.user as any)?.id || (s.user as any)?._id)
@@ -635,10 +639,10 @@ export default function WatchNowTVShows({
 
   // ── Auto Next Episode Logic ──
   const hasNextEpisode = useMemo(() => {
-    if (!_episodes || _episodes.length === 0) return false;
-    const maxEp = Math.max(..._episodes.map(ep => ep.episode_number));
+    if (!episodes || episodes.length === 0) return false;
+    const maxEp = Math.max(...episodes.map(ep => ep.episode_number));
     return selectedEpisode < maxEp;
-  }, [_episodes, selectedEpisode]);
+  }, [episodes, selectedEpisode]);
 
   const goToNextEpisode = useCallback(() => {
     if (!hasNextEpisode) return;
@@ -700,21 +704,40 @@ export default function WatchNowTVShows({
     if (countdownIntervalRef.current) { clearInterval(countdownIntervalRef.current); countdownIntervalRef.current = null; }
   }, []);
 
+  const activeBilingualSlot = useMemo(() => {
+    if (!isBilingualMode) return null;
+    return bilingual.primarySlot || bilingual.slots.find((s) => s.available) || bilingual.slots[0] || null;
+  }, [isBilingualMode, bilingual.primarySlot, bilingual.slots]);
+
+  const canStreamBilingual =
+    isBilingualMode &&
+    bilingual.status === 'ready' &&
+    Boolean(activeBilingualSlot?.available && activeBilingualSlot.playableUrl);
+  const canStreamCurrentSource =
+    (selectedServer === 'server1' && Boolean(effectiveStreamUrl)) || canStreamBilingual;
+
   // Handler cho nút Stream: Chuyển hướng trực tiếp sang Sảnh để tạo phòng
   const handleStreamClick = async () => {
     if (!isAuthenticated) {
       setStreamPopup({ type: 'auth' });
       return;
     }
-    if (!effectiveStreamUrl) return;
+
+    const isStreamingBilingual = canStreamBilingual && Boolean(activeBilingualSlot);
+    const targetStreamUrl = isStreamingBilingual
+      ? activeBilingualSlot?.playableUrl || ''
+      : effectiveStreamUrl;
+    if (!targetStreamUrl) return;
 
     // Determine effective audio for streaming
-    const streamAudio = selectedAudio || (tvShowLinks.vietsub ? 'vietsub' : tvShowLinks.dubbed ? 'dubbed' : '');
+    const streamAudio = isStreamingBilingual
+      ? 'bilingual'
+      : selectedAudio || (tvShowLinks.vietsub ? 'vietsub' : tvShowLinks.dubbed ? 'dubbed' : '');
 
     // Check for duplicate room first
     setIsCheckingStream(true);
     try {
-      const res = await api.get(`/rooms/check-duplicate?movieId=${tvShow.id}&audio=${streamAudio}`);
+      const res = await api.get(`/rooms/check-duplicate?movieId=${tvShow.id}&audio=${streamAudio}&season=${selectedSeason}`);
       if (res.data.duplicate) {
         setStreamPopup({ type: 'duplicate', roomId: res.data.existing_room_id });
         setIsCheckingStream(false);
@@ -728,22 +751,47 @@ export default function WatchNowTVShows({
 
     let playlistKey = '';
     if (typeof window !== 'undefined') {
-      const prefix = `watch-party-tvshow-${tvShow.id}-${selectedSeason}-`;
-      let newestMatchedTime = 0;
-      for (let i = 0; i < sessionStorage.length; i++) {
-        const key = sessionStorage.key(i) || '';
-        if (key.startsWith(prefix)) {
-          const timestamp = Number(key.split('-').pop()) || 0;
-          if (timestamp > newestMatchedTime) {
-            newestMatchedTime = timestamp;
-            playlistKey = key;
+      if (isStreamingBilingual && Array.isArray(episodes) && episodes.length > 0) {
+        playlistKey = `watch-party-tvshow-${tvShow.id}-${selectedSeason}-${Date.now()}`;
+        try {
+          sessionStorage.setItem(
+            playlistKey,
+            JSON.stringify({
+              movieId: String(tvShow.id),
+              season: selectedSeason,
+              currentEpisode: selectedEpisode,
+              title: tvShow.name,
+              episodes: episodes.map((ep) => ({
+                id: String(ep.id),
+                name: ep.name,
+                episode_number: ep.episode_number,
+                season_number: ep.season_number || selectedSeason,
+                still_path: ep.still_path || '',
+                air_date: ep.air_date || '',
+              })),
+            })
+          );
+        } catch {
+          playlistKey = '';
+        }
+      } else {
+        const prefix = `watch-party-tvshow-${tvShow.id}-${selectedSeason}-`;
+        let newestMatchedTime = 0;
+        for (let i = 0; i < sessionStorage.length; i++) {
+          const key = sessionStorage.key(i) || '';
+          if (key.startsWith(prefix)) {
+            const timestamp = Number(key.split('-').pop()) || 0;
+            if (timestamp > newestMatchedTime) {
+              newestMatchedTime = timestamp;
+              playlistKey = key;
+            }
           }
         }
       }
     }
 
     const params = new URLSearchParams({
-      streamUrl: effectiveStreamUrl,
+      streamUrl: targetStreamUrl,
       title: `${tvShow.name} - S${selectedSeason} E${selectedEpisode}`,
       movieId: String(tvShow.id),
       poster: tvShow.poster || '',
@@ -755,13 +803,20 @@ export default function WatchNowTVShows({
     if (playlistKey) {
       params.set('playlistKey', playlistKey);
     }
+    if (isStreamingBilingual && activeBilingualSlot) {
+      const bilingualData = buildRoomBilingualDataFromSlot(activeBilingualSlot, tvShow.originalLanguage);
+      const bilingualKey = saveBilingualLobbyPayload({
+        bilingualData,
+        movieId: String(tvShow.id),
+        season: selectedSeason,
+        episode: selectedEpisode,
+      });
+      if (bilingualKey) {
+        params.set('bilingualKey', bilingualKey);
+      }
+    }
     router.push(`/streaming-lobby?${params.toString()}`);
   };
-
-  const activeBilingualSlot = useMemo(() => {
-    if (!isBilingualMode) return null;
-    return bilingual.primarySlot || bilingual.slots.find((s) => s.available) || bilingual.slots[0] || null;
-  }, [isBilingualMode, bilingual.primarySlot, bilingual.slots]);
 
   const preferences = useBilingualPreferences(savedProgress, hasLoadedSavedProgress);
 
@@ -959,7 +1014,7 @@ export default function WatchNowTVShows({
               )}
 
               {/* Stream Button */}
-              {selectedServer === 'server1' && effectiveStreamUrl && (
+              {canStreamCurrentSource && (
                 <div className="relative" ref={streamBtnRef}>
                   <button
                     onClick={handleStreamClick}

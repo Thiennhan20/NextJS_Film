@@ -150,7 +150,10 @@
     "noOverview": "Hiện chưa có tóm tắt nội dung cho phim này.",
     "viewMoviePage": "Xem trang phim",
     "close": "Đóng",
-    "loadingDetails": "Đang tải thông tin chi tiết..."
+    "loadingDetails": "Đang tải thông tin chi tiết...",
+    "bilingualBadge": "Song ngữ",
+    "resolvingBilingual": "Đang lấy luồng song ngữ...",
+    "bilingualResolveFailed": "Không tải được nguồn song ngữ cho phim này. Vui lòng thử lại từ trang xem phim."
   },
   "StreamingRoom": {
     "lobby": "Sảnh chờ",
@@ -257,6 +260,11 @@
     "close": "Đóng",
     "cancel": "Hủy",
     "confirmKick": "Mời rời phòng",
-    "kickUserTitle": "Mời thành viên rời phòng"
+    "kickUserTitle": "Mời thành viên rời phòng",
+    "bilingualBadge": "Song ngữ",
+    "refreshBilingualSource": "Đổi nguồn",
+    "refreshingBilingualSource": "Đang đổi...",
+    "sourceRefreshedNotice": "Đã chuyển sang luồng song ngữ mới",
+    "resolvingEpisode": "Đang tải tập song ngữ..."
   }
 }

@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useRef, type Dispatch, type SetStateAction } from "react";
 import { useTranslations } from "next-intl";
-import type { BilingualSubtitleSettings } from "@/lib/bilingual";
+import type { BilingualSubtitleSettings, BilingualSubDisplayMode } from "@/lib/bilingual";
 import {
   AUDIO_PRESETS,
   type AudioSettings,
@@ -12,6 +12,8 @@ interface PlayerSettingsProps {
   show: boolean;
   onToggle: () => void;
   disabled?: boolean;
+  /** Disable only the playback speed control (e.g. synced Watch Party viewer) */
+  disableSpeed?: boolean;
 
   // Speed
   speed: number;
@@ -78,6 +80,7 @@ const PlayerSettings: React.FC<PlayerSettingsProps> = ({
   show,
   onToggle,
   disabled = false,
+  disableSpeed = false,
   speed,
   onSpeedChange,
   qualities,
@@ -199,10 +202,15 @@ const PlayerSettings: React.FC<PlayerSettingsProps> = ({
             >
               {/* Option 1: Tốc độ phát (Speed) */}
               <button
-                onClick={() => setMenuView("speed")}
-                className={`w-full flex items-center justify-between rounded-lg bg-white/0 hover:bg-white/5 text-left transition-all cursor-pointer group ${
+                type="button"
+                disabled={disableSpeed}
+                onClick={disableSpeed ? undefined : () => setMenuView("speed")}
+                className={`w-full flex items-center justify-between rounded-lg bg-white/0 text-left transition-all group ${
+                  disableSpeed ? "opacity-45 cursor-not-allowed" : "hover:bg-white/5 cursor-pointer"
+                } ${
                   isCompact ? "px-2 py-1.5" : "px-2.5 py-2"
                 }`}
+                title={disableSpeed ? t("settingsDisabled") : undefined}
               >
                 <div className="flex items-center gap-2.5 sm:gap-3">
                   <svg
@@ -267,7 +275,7 @@ const PlayerSettings: React.FC<PlayerSettingsProps> = ({
               </button>
 
               {/* Option 2b: Phụ đề Song ngữ (Bilingual Subtitles) */}
-              {bilingualSubtitleSettings?.visible && (
+              {(bilingualSubtitleSettings?.visible || bilingualSubtitleSettings?.onSubModeChange) && (
                 <button
                   onClick={() => setMenuView("subtitles")}
                   className={`w-full flex items-center justify-between rounded-lg bg-white/0 hover:bg-white/5 text-left transition-all cursor-pointer group ${
@@ -291,11 +299,13 @@ const PlayerSettings: React.FC<PlayerSettingsProps> = ({
                   </div>
                   <div className="flex items-center gap-1.5 text-gray-400 text-[10px] sm:text-xs shrink-0">
                     <span className="group-hover:text-gray-300 transition-colors font-medium">
-                      {bilingualSubtitleSettings.displayedOffsetSec !== 0
-                        ? `${bilingualSubtitleSettings.displayedOffsetSec > 0 ? "+" : ""}${bilingualSubtitleSettings.displayedOffsetSec.toFixed(1)}s`
-                        : bilingualSubtitleSettings.canToggleStackOrder
-                          ? (bilingualSubtitleSettings.stackOrder === "en-top" ? "EN · VI" : "VI · EN")
-                          : "+0.0s"}
+                      {!bilingualSubtitleSettings.visible
+                        ? t("playerSettings.subtitlesOff")
+                        : bilingualSubtitleSettings.displayedOffsetSec !== 0
+                          ? `${bilingualSubtitleSettings.displayedOffsetSec > 0 ? "+" : ""}${bilingualSubtitleSettings.displayedOffsetSec.toFixed(1)}s`
+                          : bilingualSubtitleSettings.canToggleStackOrder
+                            ? (bilingualSubtitleSettings.stackOrder === "en-top" ? "EN · VI" : "VI · EN")
+                            : "+0.0s"}
                     </span>
                     <svg className="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" strokeWidth="2.5" viewBox="0 0 24 24">
                       <path strokeLinecap="round" strokeLinejoin="round" d="M9 5l7 7-7 7" />
@@ -580,7 +590,7 @@ const PlayerSettings: React.FC<PlayerSettingsProps> = ({
           )}
 
           {/* 3b. BILINGUAL SUBTITLES CUSTOMIZATION MENU */}
-          {menuView === "subtitles" && bilingualSubtitleSettings?.visible && (
+          {menuView === "subtitles" && bilingualSubtitleSettings && (bilingualSubtitleSettings.visible || bilingualSubtitleSettings.onSubModeChange) && (
             <div data-no-toggle className="flex flex-col min-h-0 flex-1">
               <div className="shrink-0">
                 {renderHeader(t("playerSettings.subtitles"))}
@@ -591,7 +601,31 @@ const PlayerSettings: React.FC<PlayerSettingsProps> = ({
                 }`}
                 style={{ touchAction: 'pan-y', WebkitOverflowScrolling: 'touch' }}
               >
-                {bilingualSubtitleSettings.canToggleStackOrder && (
+                {bilingualSubtitleSettings.onSubModeChange && (
+                  <div className="grid grid-cols-4 gap-1">
+                    {([
+                      { mode: "both", label: t("bilingualSubBothShort") },
+                      { mode: "vi", label: t("bilingualSubVi") },
+                      { mode: "en", label: t("bilingualSubEn") },
+                      { mode: "off", label: t("bilingualSubOff") },
+                    ] as Array<{ mode: BilingualSubDisplayMode; label: string }>).map((opt) => (
+                      <button
+                        key={opt.mode}
+                        type="button"
+                        onClick={() => bilingualSubtitleSettings.onSubModeChange?.(opt.mode)}
+                        className={`rounded-lg py-1 px-1 text-[10px] font-bold transition cursor-pointer truncate ${
+                          bilingualSubtitleSettings.subMode === opt.mode
+                            ? "bg-cyan-500/25 text-cyan-200 border border-cyan-400/50"
+                            : "bg-white/5 text-gray-300 hover:bg-white/10 border border-white/10"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {bilingualSubtitleSettings.visible && bilingualSubtitleSettings.canToggleStackOrder && (
                   <button
                     type="button"
                     onClick={bilingualSubtitleSettings.onToggleStackOrder}

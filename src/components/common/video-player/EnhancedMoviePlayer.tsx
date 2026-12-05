@@ -139,6 +139,10 @@ export interface EnhancedMoviePlayerProps {
   bilingualMeta?: SavedBilingualMeta | null;
   /** Original movie/show language (e.g. 'ja', 'ko', 'zh', 'en') for auto-selecting native audio track */
   originalLanguage?: string;
+  /** Optional hook called when mid-stream 401/403/410 token expiration is detected */
+  onStreamExpired?: () => void;
+  /** When true, swapping src mid-playback preserves paused state instead of forcing play */
+  preservePlayStateOnSrcChange?: boolean;
 }
 
 // ─── Constants ────────────────────────────────────────────────────
@@ -644,12 +648,16 @@ function computeSizeAwareAutoCap(
 
 // ─── Component ────────────────────────────────────────────────────
 const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProps>(
-  ({ src, poster, autoPlay = false, onError, movieId, server, audio, title, season, episode, isTVShow = false, userId, viewerMode = false, onToggleChat, isStreamingRoom = false, fullscreenTarget, hostHasPlayed = false, chatUnreadCount = 0, waitingForHost = false, waitReason, onVideoEnded, endOverlay, watchUrl, cleanHlsInBrowser = false, latestWatchUrl, savedDuration, savedTime, savedWatchUrl, onUpdateSource, onSkipUpdateSource, hasLoadedSavedProgress, audioSettings, onAudioSettingsChange, onTogglePlaylist, showPlaylist = false, externalSubtitles, subtitleOverlay, disableNativeSubtitles = false, nativeBilingualCues, enableQualityMenu = false, externalQualityOptions, activeExternalQualityIndex, onExternalQualityChange, bilingualSubtitleSettings, subMode, bilingualMeta, originalLanguage }, ref) => {
+  ({ src, poster, autoPlay = false, onError, movieId, server, audio, title, season, episode, isTVShow = false, userId, viewerMode = false, onToggleChat, isStreamingRoom = false, fullscreenTarget, hostHasPlayed = false, chatUnreadCount = 0, waitingForHost = false, waitReason, onVideoEnded, endOverlay, watchUrl, cleanHlsInBrowser = false, latestWatchUrl, savedDuration, savedTime, savedWatchUrl, onUpdateSource, onSkipUpdateSource, hasLoadedSavedProgress, audioSettings, onAudioSettingsChange, onTogglePlaylist, showPlaylist = false, externalSubtitles, subtitleOverlay, disableNativeSubtitles = false, nativeBilingualCues, enableQualityMenu = false, externalQualityOptions, activeExternalQualityIndex, onExternalQualityChange, bilingualSubtitleSettings, subMode, bilingualMeta, originalLanguage, onStreamExpired, preservePlayStateOnSrcChange = false }, ref) => {
     const innerRef = useRef<HTMLVideoElement>(null);
     const hlsRef = useRef<Hls | null>(null);
     const innerContainerRef = useRef<HTMLDivElement>(null);
     const onErrorRef = useRef(onError);
     onErrorRef.current = onError;
+    const onStreamExpiredRef = useRef(onStreamExpired);
+    onStreamExpiredRef.current = onStreamExpired;
+    const preservePlayStateOnSrcChangeRef = useRef(preservePlayStateOnSrcChange);
+    preservePlayStateOnSrcChangeRef.current = preservePlayStateOnSrcChange;
     const hasExternalSubtitlesRef = useRef(Boolean((externalSubtitles && externalSubtitles.length > 0) || disableNativeSubtitles));
     hasExternalSubtitlesRef.current = Boolean((externalSubtitles && externalSubtitles.length > 0) || disableNativeSubtitles);
     const enableQualityMenuRef = useRef(Boolean(enableQualityMenu));
@@ -857,6 +865,22 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
 
     const [activeSubIndex, setActiveSubIndex] = useState<number>(0);
     const [showSubMenu, setShowSubMenu] = useState(false);
+    const subMenuRef = useRef<HTMLDivElement>(null);
+
+    useEffect(() => {
+      if (!showSubMenu) return;
+      const handleOutsideClick = (event: MouseEvent | TouchEvent) => {
+        if (subMenuRef.current && !subMenuRef.current.contains(event.target as Node)) {
+          setShowSubMenu(false);
+        }
+      };
+      document.addEventListener('mousedown', handleOutsideClick);
+      document.addEventListener('touchstart', handleOutsideClick);
+      return () => {
+        document.removeEventListener('mousedown', handleOutsideClick);
+        document.removeEventListener('touchstart', handleOutsideClick);
+      };
+    }, [showSubMenu]);
     const [isBuffering, setIsBuffering] = useState(false);
     const [isSeeking, setIsSeeking] = useState(false);
     const userSeekingRef = useRef(false);
@@ -1130,16 +1154,16 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
 
     // ─── Auto-hide controls ─────────────────────────────────
     useEffect(() => {
-      if (isPlaying && showControls) {
+      if (isPlaying && showControls && !showSubMenu && !showSettings) {
         if (hideControlsTimer.current) clearTimeout(hideControlsTimer.current);
         const hideDelay = isFullscreen ? 1500 : 3000;
         hideControlsTimer.current = setTimeout(() => setShowControls(false), hideDelay);
-      } else if (!isPlaying) {
+      } else if (!isPlaying || showSubMenu || showSettings) {
         setShowControls(true);
         if (hideControlsTimer.current) clearTimeout(hideControlsTimer.current);
       }
       return () => { if (hideControlsTimer.current) clearTimeout(hideControlsTimer.current); };
-    }, [isPlaying, showControls, isFullscreen]);
+    }, [isPlaying, showControls, isFullscreen, showSubMenu, showSettings]);
 
     // Show controls on user interaction (throttled for mousemove)
     const handleUserInteraction = useCallback(() => {
@@ -1147,19 +1171,19 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       mouseMoveThrottleRef.current = setTimeout(() => { mouseMoveThrottleRef.current = null; }, 50);
 
       setShowControls(true);
-      if (isPlaying) {
+      if (isPlaying && !showSubMenu && !showSettings) {
         if (hideControlsTimer.current) clearTimeout(hideControlsTimer.current);
         const hideDelay = isFullscreen ? 1500 : 3000;
         hideControlsTimer.current = setTimeout(() => setShowControls(false), hideDelay);
       }
-    }, [isPlaying, isFullscreen]);
+    }, [isPlaying, isFullscreen, showSubMenu, showSettings]);
 
     const handleMouseLeave = useCallback(() => {
-      if (isPlaying) {
+      if (isPlaying && !showSubMenu && !showSettings) {
         if (hideControlsTimer.current) clearTimeout(hideControlsTimer.current);
         setShowControls(false);
       }
-    }, [isPlaying]);
+    }, [isPlaying, showSubMenu, showSettings]);
 
     // ─── Fullscreen listeners ───────────────────────────────
     useEffect(() => {
@@ -1274,6 +1298,8 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         activeQualityFamilyRef.current = '';
       }
 
+      const wasPlayingBeforeSrcChange = !video.paused && !video.ended;
+
       // Determine target time to resume playback at (e.g. for audio or cross-codec quality switches)
       let targetResumeTime = 0;
       const qualitySwitchResume = qualitySwitchResumeRef.current;
@@ -1290,8 +1316,11 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         isConfirmUpdateRef.current = false;
         targetResumeTime = 0;
       } else {
-        // This is a manual audio switch! Resume from current time
-        targetResumeTime = videoProgressRef.current.currentTime;
+        // This is a manual audio switch or silent stream token renewal! Resume from current time
+        targetResumeTime = Math.max(
+          (video.currentTime || 0) - timeOffsetRef.current,
+          videoProgressRef.current.currentTime || 0
+        );
       }
       const initialHlsStartPos = targetResumeTime > 0 ? targetResumeTime : 0;
 
@@ -1341,14 +1370,22 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
           pendingSeekRef.current = targetResumeTime;
           video.currentTime = targetResumeTime;
           emitCurrentTime(targetResumeTime);
-          video.play().catch(() => {});
+          if (!preservePlayStateOnSrcChangeRef.current || wasPlayingBeforeSrcChange) {
+            video.play().catch(() => {});
+          }
         } else if (autoPlay || shouldPlayOnLoadRef.current) {
           video.play().catch(() => { });
           shouldPlayOnLoadRef.current = false;
         }
       };
 
-      const reportNativeError = () => onErrorRef.current?.();
+      const reportNativeError = () => {
+        if (video.readyState >= 2 && onStreamExpiredRef.current) {
+          onStreamExpiredRef.current();
+          return;
+        }
+        onErrorRef.current?.();
+      };
       const loadPlaybackSource = (playbackSrc: string) => {
         if (cancelled) return;
         const isProxiedPlayback = /\/hls-proxy\b/i.test(playbackSrc);
@@ -1383,6 +1420,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
           // Track consecutive non-fatal fragment failures and startLoad restarts
           let consecutiveFragErrors = 0;
           let consecutiveFragRestarts = 0;
+          let expiredHttpErrors = 0;
           let nonAvcErrors = 0;
 
           hls.on(Hls.Events.MANIFEST_PARSED, (_, data: { levels: Level[] }) => {
@@ -1682,13 +1720,32 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
               hls?.destroy();
             };
 
+            const errorHttpCode = Number(data.response?.code || 0);
+            const isAuthExpiredHttp =
+              (data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR ||
+                data.details === Hls.ErrorDetails.LEVEL_LOAD_ERROR ||
+                data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR ||
+                data.details === Hls.ErrorDetails.KEY_LOAD_ERROR) &&
+              (errorHttpCode === 401 || errorHttpCode === 403 || errorHttpCode === 410);
+
+            if (isAuthExpiredHttp && onStreamExpiredRef.current) {
+              expiredHttpErrors += 1;
+              if (data.fatal || errorHttpCode === 410 || expiredHttpErrors >= 2) {
+                onStreamExpiredRef.current();
+                if (data.fatal) {
+                  hls?.destroy();
+                }
+                return;
+              }
+            }
+
             // ── Non-fatal error handling ──
             if (!data.fatal) {
               const nonFatalHttpCode = Number(data.response?.code || 0);
               const isDeadSingleLevelFrag =
                 (data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR ||
                   data.details === Hls.ErrorDetails.KEY_LOAD_ERROR) &&
-                (nonFatalHttpCode === 403 || nonFatalHttpCode === 404 || nonFatalHttpCode === 410) &&
+                (nonFatalHttpCode === 401 || nonFatalHttpCode === 403 || nonFatalHttpCode === 404 || nonFatalHttpCode === 410) &&
                 (hls?.levels?.length || 0) <= 1 &&
                 video.readyState < 2;
               if (isDeadSingleLevelFrag) {
@@ -2957,7 +3014,12 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       if (clamped > 0) localStorage.setItem('player-volume', String(clamped));
     }, [ref]);
 
-    const toggleSettings = useCallback(() => setShowSettings(prev => !prev), []);
+    const toggleSettings = useCallback(() => {
+      setShowSettings((prev) => {
+        if (!prev) setShowSubMenu(false);
+        return !prev;
+      });
+    }, []);
 
     // ─── Keyboard shortcuts ─────────────────────────────────
     useEffect(() => {
@@ -3137,6 +3199,11 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         if (clickTimerRef.current) clearTimeout(clickTimerRef.current);
       };
     }, []);
+
+    const hasBilingualSubModeToggle = Boolean(bilingualSubtitleSettings?.onSubModeChange);
+    const activeBilingualSubMode: BilingualSubDisplayMode = bilingualSubtitleSettings?.subMode ?? subMode ?? 'both';
+    const hasSubMenuOptions = hasBilingualSubModeToggle || resolvedSubtitles.length > 0 || hlsSubTracks.length > 0;
+    const isSubActive = hasBilingualSubModeToggle ? activeBilingualSubMode !== 'off' : activeSubIndex >= 0;
 
     // ─── Render ─────────────────────────────────────────────
     return (
@@ -3624,8 +3691,8 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
             </div>
 
             <div className="flex items-center gap-1.5 sm:gap-2">
-              {(resolvedSubtitles.length > 0 || hlsSubTracks.length > 0) && (
-                <div className="relative">
+              {hasSubMenuOptions && (
+                <div ref={subMenuRef} data-no-toggle className="relative">
                   <button
                     type="button"
                     onClick={(e) => {
@@ -3634,9 +3701,11 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
                       setShowSettings(false);
                     }}
                     className={`px-2 py-1 sm:px-2.5 sm:py-1.5 rounded text-[11px] sm:text-xs font-bold border transition-colors ${
-                      activeSubIndex >= 0
-                        ? 'bg-amber-400 text-black border-amber-300'
-                        : 'bg-white/10 hover:bg-white/20 text-white border-white/15'
+                      hasBilingualSubModeToggle && isSubActive
+                        ? 'bg-cyan-500/25 text-cyan-200 border-cyan-400/50 hover:bg-cyan-500/35'
+                        : !hasBilingualSubModeToggle && isSubActive
+                          ? 'bg-amber-400 text-black border-amber-300'
+                          : 'bg-white/10 hover:bg-white/20 text-white border-white/15'
                     }`}
                     aria-label={t('playerSettings.subtitles')}
                     title={t('playerSettings.subtitles')}
@@ -3651,29 +3720,59 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
                       <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-white/50">
                         {t('playerSettings.subtitles')}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => { setActiveSubIndex(-1); setShowSubMenu(false); }}
-                        className={`w-full text-left px-2.5 py-1.5 rounded-lg flex items-center justify-between ${
-                          activeSubIndex < 0 ? 'bg-amber-400/20 text-amber-300 font-semibold' : 'text-white/80 hover:bg-white/10'
-                        }`}
-                      >
-                        <span>{t('playerSettings.subtitlesOff')}</span>
-                        {activeSubIndex < 0 ? <span>✓</span> : null}
-                      </button>
-                      {(resolvedSubtitles.length > 0 ? resolvedSubtitles : hlsSubTracks).map((sub, idx) => (
-                        <button
-                          key={sub.id}
-                          type="button"
-                          onClick={() => { setActiveSubIndex(idx); setShowSubMenu(false); }}
-                          className={`w-full text-left px-2.5 py-1.5 rounded-lg flex items-center justify-between ${
-                            activeSubIndex === idx ? 'bg-amber-400/20 text-amber-300 font-semibold' : 'text-white/80 hover:bg-white/10'
-                          }`}
-                        >
-                          <span className="truncate">{sub.label}</span>
-                          {activeSubIndex === idx ? <span>✓</span> : null}
-                        </button>
-                      ))}
+                      {hasBilingualSubModeToggle ? (
+                        (
+                          [
+                            { mode: 'both', label: t('bilingualSubBothShort') },
+                            { mode: 'vi', label: t('bilingualSubVi') },
+                            { mode: 'en', label: t('bilingualSubEn') },
+                            { mode: 'off', label: t('bilingualSubOff') },
+                          ] as Array<{ mode: BilingualSubDisplayMode; label: string }>
+                        ).map((opt) => (
+                          <button
+                            key={opt.mode}
+                            type="button"
+                            onClick={() => {
+                              bilingualSubtitleSettings?.onSubModeChange?.(opt.mode);
+                              setShowSubMenu(false);
+                            }}
+                            className={`w-full text-left px-2.5 py-1.5 rounded-lg flex items-center justify-between transition-colors ${
+                              activeBilingualSubMode === opt.mode
+                                ? 'bg-cyan-500/20 text-cyan-200 font-semibold'
+                                : 'text-white/80 hover:bg-white/10'
+                            }`}
+                          >
+                            <span className="truncate">{opt.label}</span>
+                            {activeBilingualSubMode === opt.mode ? <span>✓</span> : null}
+                          </button>
+                        ))
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => { setActiveSubIndex(-1); setShowSubMenu(false); }}
+                            className={`w-full text-left px-2.5 py-1.5 rounded-lg flex items-center justify-between ${
+                              activeSubIndex < 0 ? 'bg-amber-400/20 text-amber-300 font-semibold' : 'text-white/80 hover:bg-white/10'
+                            }`}
+                          >
+                            <span>{t('playerSettings.subtitlesOff')}</span>
+                            {activeSubIndex < 0 ? <span>✓</span> : null}
+                          </button>
+                          {(resolvedSubtitles.length > 0 ? resolvedSubtitles : hlsSubTracks).map((sub, idx) => (
+                            <button
+                              key={sub.id}
+                              type="button"
+                              onClick={() => { setActiveSubIndex(idx); setShowSubMenu(false); }}
+                              className={`w-full text-left px-2.5 py-1.5 rounded-lg flex items-center justify-between ${
+                                activeSubIndex === idx ? 'bg-amber-400/20 text-amber-300 font-semibold' : 'text-white/80 hover:bg-white/10'
+                              }`}
+                            >
+                              <span className="truncate">{sub.label}</span>
+                              {activeSubIndex === idx ? <span>✓</span> : null}
+                            </button>
+                          ))}
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
@@ -3687,7 +3786,8 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
                 onSpeedChange={handleSettingsSpeedChange}
                 onQualityChange={handleSettingsQualityChange}
                 onToggle={toggleSettings}
-                disabled={viewerMode}
+                disabled={viewerMode && !bilingualSubtitleSettings}
+                disableSpeed={viewerMode}
                 containerWidth={playerWidth}
                 containerHeight={playerHeight}
                 audioSettings={audioSettings}

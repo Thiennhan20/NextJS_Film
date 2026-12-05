@@ -102,17 +102,23 @@ const nextConfig: NextConfig = {
   },
   // Add headers for better performance
   async headers() {
+    const isProduction = process.env.NODE_ENV === 'production';
     return [
-      {
-        // Static assets (JS, CSS) - cache lâu dài vì có hash trong tên file
-        source: '/_next/static/(.*)',
-        headers: [
-          {
-            key: 'Cache-Control',
-            value: 'public, max-age=31536000, immutable',
-          },
-        ],
-      },
+      ...(isProduction
+        ? [
+            {
+              // Static assets (JS, CSS) - chỉ cache immutable ở production (có content hash)
+              // Dev mode (--turbopack) dùng tên chunk theo entrypoint nên không được cache immutable
+              source: '/_next/static/(.*)',
+              headers: [
+                {
+                  key: 'Cache-Control',
+                  value: 'public, max-age=31536000, immutable',
+                },
+              ],
+            },
+          ]
+        : []),
       {
         // Images và assets trong public folder - cache vừa phải
         // Tách thành nhiều routes vì Next.js không cho phép capturing groups

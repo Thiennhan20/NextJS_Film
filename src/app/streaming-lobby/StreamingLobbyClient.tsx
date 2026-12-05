@@ -10,6 +10,14 @@ import useAuthStore from '@/store/useAuthStore';
 import api from '@/lib/axios';
 import { useTranslations } from 'next-intl';
 import ProtectedRoomModal from './ProtectedRoomModal';
+import { getBilingualApiBaseUrl, type BilingualResolveResponse, type SavedBilingualMeta } from '@/lib/bilingual';
+import { getFirstAvailableBilingualSlot } from '@/hooks/useBilingualSources';
+import {
+  buildRoomBilingualDataFromSlot,
+  isBilingualStreamAudio,
+  loadBilingualLobbyPayload,
+  type RoomBilingualData,
+} from '@/lib/bilingualStreaming';
 
 interface Particle {
   x: number;
@@ -33,6 +41,7 @@ interface ActiveRoom {
   created_at: number;
   ttl_seconds: number;
   content_type?: string;
+  audio?: string;
   season?: number | null;
   current_episode?: number | null;
   has_password?: boolean;
@@ -68,6 +77,8 @@ function StreamingLobbyContent() {
     : (seasonFromParams || episodeFromParams || /\b(s\d+\s*e\d+|s\d+|e\d+|ep\s*\d+|ep\.\d+|season\s*\d+|tập\s*\d+|episode\s*\d+|ss\d+|ss\s*\d+)\b/i.test(titleFromParams) ? 'tvshow' : 'movie');
   const audioFromParams = searchParams.get('audio') || '';
   const playlistKeyFromParams = searchParams.get('playlistKey') || '';
+  const bilingualKeyFromParams = searchParams.get('bilingualKey') || '';
+  const [resolvingBilingual, setResolvingBilingual] = useState(false);
 
   // State
   const [joinRoomId, setJoinRoomId] = useState('');
@@ -98,6 +109,9 @@ function StreamingLobbyContent() {
     episode?: number | string | null;
     audio?: string;
     playlistKey?: string;
+    bilingualKey?: string;
+    bilingualData?: RoomBilingualData | null;
+    bilingualMeta?: SavedBilingualMeta | null;
   }
 
   const [createdRoom, setCreatedRoom] = useState<{
@@ -110,11 +124,13 @@ function StreamingLobbyContent() {
     password?: string;
     type?: string;
     movieId?: string;
+    audio?: string;
   } | null>(null);
 
   // Selected stream for central room creation console
   const [selectedStream, setSelectedStream] = useState<SelectedStream | null>(() => {
     if (streamUrlFromParams) {
+      const storedBilingual = loadBilingualLobbyPayload(bilingualKeyFromParams);
       return {
         streamUrl: streamUrlFromParams,
         title: titleFromParams,
@@ -123,8 +139,11 @@ function StreamingLobbyContent() {
         type: typeFromParams === 'tvshow' ? 'tvshow' : 'movie',
         season: seasonFromParams,
         episode: episodeFromParams,
-        audio: audioFromParams,
+        audio: isBilingualStreamAudio(audioFromParams) ? 'bilingual' : audioFromParams,
         playlistKey: playlistKeyFromParams,
+        bilingualKey: bilingualKeyFromParams,
+        bilingualData: storedBilingual?.bilingualData || null,
+        bilingualMeta: storedBilingual?.bilingualMeta || storedBilingual?.bilingualData?.bilingualMeta || null,
       };
     }
     return null;
@@ -133,6 +152,7 @@ function StreamingLobbyContent() {
   // Sync selectedStream when URL params change
   useEffect(() => {
     if (streamUrlFromParams) {
+      const storedBilingual = loadBilingualLobbyPayload(bilingualKeyFromParams);
       setSelectedStream({
         streamUrl: streamUrlFromParams,
         title: titleFromParams,
@@ -141,11 +161,14 @@ function StreamingLobbyContent() {
         type: typeFromParams === 'tvshow' ? 'tvshow' : 'movie',
         season: seasonFromParams,
         episode: episodeFromParams,
-        audio: audioFromParams,
+        audio: isBilingualStreamAudio(audioFromParams) ? 'bilingual' : audioFromParams,
         playlistKey: playlistKeyFromParams,
+        bilingualKey: bilingualKeyFromParams,
+        bilingualData: storedBilingual?.bilingualData || null,
+        bilingualMeta: storedBilingual?.bilingualMeta || storedBilingual?.bilingualData?.bilingualMeta || null,
       });
     }
-  }, [streamUrlFromParams, titleFromParams, movieIdFromParams, posterFromParams, typeFromParams, seasonFromParams, episodeFromParams, audioFromParams, playlistKeyFromParams]);
+  }, [streamUrlFromParams, titleFromParams, movieIdFromParams, posterFromParams, typeFromParams, seasonFromParams, episodeFromParams, audioFromParams, playlistKeyFromParams, bilingualKeyFromParams]);
 
   // Privacy & Password states ("button để kéo riêng tư")
   const pwdFromParams = searchParams.get('pwd') || '';
@@ -170,11 +193,13 @@ function StreamingLobbyContent() {
     season?: number | null;
     episode?: number | null;
     audio?: string;
+    bilingualMeta?: SavedBilingualMeta | null;
     source: 'watched' | 'history';
   }
 
   // Universal handler: select any stream into central Create Room console
   const handleSelectRecentStream = (item: RecentStreamItem) => {
+    const isBilingual = isBilingualStreamAudio(item.audio);
     setSelectedStream({
       streamUrl: item.streamUrl,
       title: item.title,
@@ -183,7 +208,9 @@ function StreamingLobbyContent() {
       type: item.type,
       season: item.season,
       episode: item.episode,
-      audio: item.audio || '',
+      audio: isBilingual ? 'bilingual' : (item.audio || ''),
+      bilingualMeta: isBilingual ? (item.bilingualMeta || null) : null,
+      bilingualData: null,
     });
     setCreatedRoom(null);
     setError('');
@@ -194,6 +221,26 @@ function StreamingLobbyContent() {
     if (targetEl) {
       targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
+  };
+
+  const renderAudioBadge = (audio?: string, compact = false) => {
+    if (!audio) return null;
+    if (isBilingualStreamAudio(audio)) {
+      return (
+        <span
+          className={`${compact ? 'px-1 py-0.5 text-[8px]' : 'px-1.5 py-0.5 text-[9px]'} font-bold rounded bg-gradient-to-r from-cyan-500 to-emerald-500 text-black uppercase shadow-sm shrink-0`}
+        >
+          {t('bilingualBadge')}
+        </span>
+      );
+    }
+    return (
+      <span
+        className={`${compact ? 'px-1 py-0.5 text-[8px]' : 'px-1.5 py-0.5 text-[9px]'} font-semibold rounded bg-gradient-to-r from-fuchsia-600 to-pink-600 text-white uppercase shadow-sm shrink-0`}
+      >
+        {audio}
+      </span>
+    );
   };
 
   interface MoviePopupDetail {
@@ -593,11 +640,7 @@ function StreamingLobbyContent() {
                       } uppercase shadow-sm`}>
                         {item.type === 'tvshow' ? t('showBadge') : t('movieBadge')}
                       </span>
-                      {item.audio && (
-                        <span className="px-1 py-0.5 text-[8px] font-bold rounded bg-gradient-to-r from-fuchsia-600 to-pink-600 text-white uppercase shadow-sm">
-                          {item.audio}
-                        </span>
-                      )}
+                      {renderAudioBadge(item.audio, true)}
                     </div>
                   </div>
 
@@ -713,11 +756,7 @@ function StreamingLobbyContent() {
                             S{item.season} E{item.episode}
                           </span>
                         ) : null}
-                        {item.audio && (
-                          <span className="px-1.5 py-0.2 text-[8px] font-semibold rounded bg-gradient-to-r from-fuchsia-600 to-pink-600 text-white uppercase">
-                            {item.audio}
-                          </span>
-                        )}
+                        {renderAudioBadge(item.audio, true)}
                       </div>
                     </div>
                   </div>
@@ -845,6 +884,7 @@ function StreamingLobbyContent() {
                   {t('movieBadge')}
                 </span>
               )}
+              {renderAudioBadge(room.audio)}
               <span
                 className={`inline-flex items-center gap-1 px-2 py-0.5 text-[9px] font-bold rounded-full border shrink-0 ${
                   room.status === 'PLAYING'
@@ -946,6 +986,82 @@ function StreamingLobbyContent() {
         }
       }
 
+      const isBilingual = isBilingualStreamAudio(selectedStream.audio);
+      let effectiveAudio = isBilingual ? 'bilingual' : (selectedStream.audio || '');
+      let effectiveStreamUrl = selectedStream.streamUrl;
+      let effectiveBilingualData = selectedStream.bilingualData || null;
+
+      if (isBilingual) {
+        const expMs = effectiveBilingualData?.expiresAt || 0;
+        const hasFreshSubs =
+          Boolean(effectiveBilingualData) &&
+          ((effectiveBilingualData?.viCandidates?.length || 0) > 0 || (effectiveBilingualData?.enCandidates?.length || 0) > 0);
+        const isExpiredOrNearExpiry = expMs > 0 && Date.now() > expMs - 90_000;
+        const needsResolve =
+          !hasFreshSubs ||
+          isExpiredOrNearExpiry ||
+          !/^https?:\/\//i.test(effectiveStreamUrl);
+
+        if (needsResolve) {
+          const cleanMovieId = String(selectedStream.movieId || '').trim();
+          if (!/^\d+$/.test(cleanMovieId)) {
+            setError(t('bilingualResolveFailed'));
+            setLoading(false);
+            return;
+          }
+          setResolvingBilingual(true);
+          try {
+            const base = getBilingualApiBaseUrl();
+            const mediaType = selectedStream.type === 'tvshow' ? 'tv' : 'movie';
+            const seasonNum = Math.max(1, Number(selectedStream.season) || 1);
+            const episodeNum = Math.max(1, Number(selectedStream.episode) || 1);
+            let resolved: BilingualResolveResponse | null = null;
+            const savedMeta = selectedStream.bilingualMeta || effectiveBilingualData?.bilingualMeta || null;
+            if (savedMeta?.rawUrl) {
+              const qcRes = await fetch(`${base}/bilingual/quick-check`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  type: mediaType,
+                  tmdbId: cleanMovieId,
+                  season: seasonNum,
+                  episode: episodeNum,
+                  savedMeta,
+                }),
+              });
+              if (qcRes.ok) {
+                const qcData = (await qcRes.json()) as BilingualResolveResponse;
+                if (qcData?.available) resolved = qcData;
+              }
+            }
+            if (!resolved) {
+              const qs = new URLSearchParams({
+                type: mediaType,
+                tmdbId: cleanMovieId,
+                season: String(seasonNum),
+                episode: String(episodeNum),
+              }).toString();
+              const res = await fetch(`${base}/bilingual/resolve?${qs}`, { cache: 'no-store' });
+              if (res.ok) {
+                resolved = (await res.json()) as BilingualResolveResponse;
+              }
+            }
+            const slot = getFirstAvailableBilingualSlot(resolved);
+            if (!slot || !slot.playableUrl) {
+              setError(t('bilingualResolveFailed'));
+              setLoading(false);
+              setResolvingBilingual(false);
+              return;
+            }
+            effectiveStreamUrl = slot.playableUrl;
+            effectiveBilingualData = buildRoomBilingualDataFromSlot(slot, resolved?.originalLanguage);
+            effectiveAudio = 'bilingual';
+          } finally {
+            setResolvingBilingual(false);
+          }
+        }
+      }
+
       let cleanPin: string | undefined = undefined;
       if (isPrivate) {
         const pin = customPassword.trim();
@@ -959,18 +1075,19 @@ function StreamingLobbyContent() {
 
       const response = await api.post('/rooms', {
         title: selectedStream.title,
-        stream_url: selectedStream.streamUrl,
+        stream_url: effectiveStreamUrl,
         movie_id: selectedStream.movieId,
-        audio: selectedStream.audio || '',
+        audio: effectiveAudio,
         content_type: selectedStream.type,
         season: selectedStream.season ? Number(selectedStream.season) : null,
         episode: selectedStream.episode ? Number(selectedStream.episode) : null,
         episode_playlist: episodePlaylist,
+        ...(isBilingual && effectiveBilingualData ? { bilingual_data: effectiveBilingualData } : {}),
         poster: selectedStream.poster || '',
         password: cleanPin,
       });
 
-      const { room_id, expires_at } = response.data;
+      const { room_id, expires_at, stream_url: serverStreamUrl } = response.data;
       if (cleanPin) {
         try { sessionStorage.setItem(`room_pin_${room_id}`, cleanPin); } catch {}
       }
@@ -978,13 +1095,14 @@ function StreamingLobbyContent() {
       setCreatedRoom({
         roomId: room_id,
         title: selectedStream.title,
-        streamUrl: selectedStream.streamUrl,
+        streamUrl: serverStreamUrl || effectiveStreamUrl,
         hostName: user?.name || 'Host',
         expiresAt: new Date(expires_at).toISOString(),
         playlistKey: selectedStream.playlistKey || undefined,
         password: cleanPin,
         type: selectedStream.type,
         movieId: selectedStream.movieId,
+        audio: effectiveAudio,
       });
       void fetchRooms();
     } catch (err: unknown) {
@@ -1003,6 +1121,7 @@ function StreamingLobbyContent() {
       }
     } finally {
       setLoading(false);
+      setResolvingBilingual(false);
     }
   };
 
@@ -1065,6 +1184,9 @@ function StreamingLobbyContent() {
       }
       if (createdRoom.playlistKey) {
         params.set('playlistKey', createdRoom.playlistKey);
+      }
+      if (createdRoom.audio) {
+        params.set('audio', createdRoom.audio);
       }
       router.push(`/streaming-room?${params.toString()}`);
     }
@@ -1565,11 +1687,7 @@ function StreamingLobbyContent() {
                         <div className="flex items-center gap-2 mt-2">
                           <div className="w-1.5 h-1.5 bg-green-400 rounded-full" />
                           <span className="text-xs text-green-400 font-medium">{t('streamReady')}</span>
-                          {selectedStream?.audio && (
-                            <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-gradient-to-r from-fuchsia-600 to-pink-600 text-white uppercase">
-                              {selectedStream.audio}
-                            </span>
-                          )}
+                          {renderAudioBadge(selectedStream?.audio)}
                         </div>
                       </div>
 
@@ -1697,7 +1815,7 @@ function StreamingLobbyContent() {
                         {loading ? (
                           <>
                             <div className="w-4 h-4 border-2 border-black/50 border-t-transparent rounded-full animate-spin" />
-                            <span>{t('creating')}</span>
+                            <span>{resolvingBilingual ? t('resolvingBilingual') : t('creating')}</span>
                           </>
                         ) : createdRoom ? (
                           <>

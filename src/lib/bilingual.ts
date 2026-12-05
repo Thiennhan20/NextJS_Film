@@ -24,6 +24,8 @@ export type BilingualSubPosition = 'bottom' | 'raised' | 'top';
 export interface BilingualSubtitleSettings {
   visible: boolean;
   canToggleStackOrder: boolean;
+  subMode?: BilingualSubDisplayMode;
+  onSubModeChange?: (mode: BilingualSubDisplayMode) => void;
   stackOrder: 'en-top' | 'vi-top';
   onToggleStackOrder: () => void;
   syncTarget: BilingualSubtitleSyncTarget;

@@ -17,6 +17,8 @@ import useAuthStore from '@/store/useAuthStore';
 import useAuthHydrated from '@/store/useAuthHydrated';
 import api from '@/lib/axios';
 import { useTranslations } from 'next-intl';
+import type { SavedBilingualMeta } from '@/lib/bilingual';
+import { isBilingualStreamAudio, saveBilingualLobbyPayload } from '@/lib/bilingualStreaming';
 
 interface StreamHistoryItem {
   id: string;
@@ -33,6 +35,7 @@ interface StreamHistoryItem {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   episode_playlist?: any[];
   poster?: string;
+  bilingual_meta?: SavedBilingualMeta | null;
 }
 
 export default function SavedStreamsClient() {
@@ -78,19 +81,31 @@ export default function SavedStreamsClient() {
 
   const handleCreateFromHistory = (item: StreamHistoryItem) => {
     if (!isAuthenticated) return;
-    if (!item.stream_url) return;
+    const isBilingual = isBilingualStreamAudio(item.audio);
+    if (!item.stream_url && !isBilingual) return;
 
     // Kéo thẳng qua trang Sảnh với thông tin phim đã lưu
     const params = new URLSearchParams({
-      streamUrl: item.stream_url,
+      streamUrl: item.stream_url || `bilingual://${item.movie_id}`,
       title: item.title,
       movieId: item.movie_id,
       poster: item.poster || '',
       type: item.content_type || 'movie',
-      audio: item.audio || '',
+      audio: isBilingual ? 'bilingual' : (item.audio || ''),
     });
     if (item.season) params.set('season', String(item.season));
     if (item.episode) params.set('episode', String(item.episode));
+    if (isBilingual && item.bilingual_meta) {
+      const bilingualKey = saveBilingualLobbyPayload({
+        bilingualMeta: item.bilingual_meta,
+        movieId: item.movie_id,
+        season: item.season,
+        episode: item.episode,
+      });
+      if (bilingualKey) {
+        params.set('bilingualKey', bilingualKey);
+      }
+    }
     router.push(`/streaming-lobby?${params.toString()}`);
   };
 
@@ -265,8 +280,14 @@ export default function SavedStreamsClient() {
                                 {isTVShow ? tLobby('showBadge') : tLobby('movieBadge')}
                               </span>
                               {item.audio && (
-                                <span className="px-2 py-0.5 text-[10px] font-bold rounded-full bg-pink-500/10 text-pink-300 border border-pink-500/20 uppercase tracking-wider">
-                                  {item.audio}
+                                <span
+                                  className={`px-2 py-0.5 text-[10px] font-bold rounded-full border uppercase tracking-wider ${
+                                    isBilingualStreamAudio(item.audio)
+                                      ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'
+                                      : 'bg-pink-500/10 text-pink-300 border-pink-500/20'
+                                  }`}
+                                >
+                                  {isBilingualStreamAudio(item.audio) ? tLobby('bilingualBadge') : item.audio}
                                 </span>
                               )}
                             </div>

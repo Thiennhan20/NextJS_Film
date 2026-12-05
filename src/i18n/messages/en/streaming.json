@@ -150,7 +150,10 @@
     "noOverview": "No synopsis available for this title.",
     "viewMoviePage": "View Movie Page",
     "close": "Close",
-    "loadingDetails": "Loading details..."
+    "loadingDetails": "Loading details...",
+    "bilingualBadge": "Bilingual",
+    "resolvingBilingual": "Resolving bilingual stream...",
+    "bilingualResolveFailed": "Could not load bilingual source for this title. Please try again from the watch page."
   },
   "StreamingRoom": {
     "lobby": "Lobby",
@@ -257,6 +260,11 @@
     "close": "Close",
     "cancel": "Cancel",
     "confirmKick": "Remove",
-    "kickUserTitle": "Remove Member"
+    "kickUserTitle": "Remove Member",
+    "bilingualBadge": "Bilingual",
+    "refreshBilingualSource": "Switch Source",
+    "refreshingBilingualSource": "Switching...",
+    "sourceRefreshedNotice": "Switched to a fresh bilingual stream",
+    "resolvingEpisode": "Loading bilingual episode..."
   }
 }
