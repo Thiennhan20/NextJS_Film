@@ -167,13 +167,20 @@ export function useWatchPartySocket({
   useEffect(() => {
     if (!roomId || !token) return;
 
-    const wsUrl = typeof window !== 'undefined' &&
+    const wsOrigin = typeof window !== 'undefined' &&
       (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
-      ? 'http://localhost:3001/watch-party'
-      : `${process.env.NEXT_PUBLIC_WS_URL || ''}/watch-party`;
+      ? 'http://localhost:3001'
+      : (
+          process.env.NEXT_PUBLIC_WS_URL ||
+          process.env.NEXT_PUBLIC_SOCKET_URL ||
+          'https://server-nextjs-film.onrender.com'
+        );
+
+    const wsUrl = `${wsOrigin.replace(/\/+$/, '')}/watch-party`;
 
     const socket = io(wsUrl, {
       auth: { token },
+      withCredentials: true,
       transports: ['websocket', 'polling'],
       reconnection: true,
       reconnectionAttempts: 10,
