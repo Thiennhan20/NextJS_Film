@@ -3390,8 +3390,8 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
 
         {/* Resume Popup */}
         {resumePopup.show && (
-          <div className="absolute inset-0 flex items-center justify-center z-20 bg-black/70 p-2 sm:p-4">
-            <div className="bg-gray-900/95 border border-gray-700 rounded-xl sm:rounded-2xl px-3.5 py-2.5 sm:px-8 sm:py-6 flex flex-col items-center gap-2 sm:gap-4 shadow-2xl max-w-full sm:max-w-sm max-h-full overflow-y-auto backdrop-blur-sm">
+          <div className="absolute inset-0 flex items-center justify-center z-20 bg-black/70 p-2 sm:p-4" data-no-toggle>
+            <div className="w-full max-w-[300px] sm:max-w-[400px] bg-gray-900/95 border border-gray-700 rounded-xl sm:rounded-2xl px-4 py-3.5 sm:px-6 sm:py-5 flex flex-col items-center gap-2.5 sm:gap-4 shadow-2xl max-h-full overflow-y-auto backdrop-blur-sm">
               <h3 className="text-white text-xs sm:text-lg font-bold tracking-wide">{t('notification')}</h3>
               <p className="text-gray-300 text-xs sm:text-base text-center leading-snug">
                 {t('stoppedAt')}{' '}
@@ -3399,9 +3399,9 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
                   {Math.floor(resumePopup.savedTime / 60)} {t('minutes')} {Math.floor(resumePopup.savedTime % 60)} {t('seconds')}
                 </span>
               </p>
-              <div className="flex flex-wrap items-center justify-center gap-2 sm:gap-3 mt-0.5 sm:mt-1">
-                <button onClick={handleResumeContinue} className="px-3 py-1.5 sm:px-5 sm:py-2.5 rounded-lg bg-green-600 hover:bg-green-500 text-white font-semibold text-xs sm:text-base whitespace-nowrap transition-colors shadow-lg hover:shadow-green-500/30">{t('resumeWatching')}</button>
-                <button onClick={handleResumeStartOver} className="px-3 py-1.5 sm:px-5 sm:py-2.5 rounded-lg bg-yellow-600 hover:bg-yellow-500 text-white font-semibold text-xs sm:text-base whitespace-nowrap transition-colors shadow-lg hover:shadow-yellow-500/30">{t('watchFromBeginning')}</button>
+              <div className="grid grid-cols-2 gap-2 sm:gap-3 w-full mt-0.5 sm:mt-1">
+                <button onClick={handleResumeContinue} className="w-full px-3 py-2 sm:px-4 sm:py-2.5 rounded-lg bg-green-600 hover:bg-green-500 text-white font-semibold text-xs sm:text-sm whitespace-nowrap transition-colors shadow-lg hover:shadow-green-500/30 cursor-pointer">{t('resumeWatching')}</button>
+                <button onClick={handleResumeStartOver} className="w-full px-3 py-2 sm:px-4 sm:py-2.5 rounded-lg bg-yellow-600 hover:bg-yellow-500 text-white font-semibold text-xs sm:text-sm whitespace-nowrap transition-colors shadow-lg hover:shadow-yellow-500/30 cursor-pointer">{t('watchFromBeginning')}</button>
               </div>
             </div>
           </div>

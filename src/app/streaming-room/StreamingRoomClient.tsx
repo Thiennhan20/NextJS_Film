@@ -7,7 +7,7 @@ import Image from 'next/image';
 import {
   ClipboardDocumentIcon as Copy, CheckIcon as Check, ArrowLeftIcon as ArrowLeft, UsersIcon as Users, HashtagIcon as Hash,
   StarIcon as Crown, LockClosedIcon as Lock, LockOpenIcon as Unlock, ArrowRightOnRectangleIcon as LogOut, SignalIcon as Radio, ClockIcon as Clock, ExclamationTriangleIcon as AlertTriangle, ShareIcon as Share2, ChevronDownIcon as ChevronDown,
-  EyeIcon, EyeSlashIcon, UserMinusIcon as UserMinus, PlusIcon as Plus, ArrowPathIcon as RefreshCw
+  EyeIcon, EyeSlashIcon, UserMinusIcon as UserMinus, PlusIcon as Plus
 } from '@heroicons/react/24/outline';
 import InviteFriendsModal from '@/components/streaming/InviteFriendsModal';
 import ConfirmDialog from '@/components/common/ConfirmDialog';
@@ -157,7 +157,6 @@ function StreamingRoomContent() {
   const [currentEpisode, setCurrentEpisode] = useState<number | null>(null);
   const [episodePlaylist, setEpisodePlaylist] = useState<EpisodePlaylistItem[]>([]);
   const [changingEpisode, setChangingEpisode] = useState<number | null>(null);
-  const [isManualRefreshing, setIsManualRefreshing] = useState(false);
   const [subMode, setSubMode] = useState<BilingualSubDisplayMode>('both');
   const [subPosition, setSubPosition] = useState<BilingualSubPosition>(() => {
     if (typeof window !== 'undefined') {
@@ -548,7 +547,7 @@ function StreamingRoomContent() {
       showNotification(`🎬 ${current_episode ? t('episodeChanged', { episode: current_episode }) : t('streamChanged')}`);
     },
 
-    onStreamRefreshed: ({ stream_url, bilingual_data, same_cut, reason }) => {
+    onStreamRefreshed: ({ stream_url, bilingual_data, same_cut }) => {
       const sameCut = Boolean(same_cut);
       if (!sameCut && videoRef.current) {
         pendingRefreshResumeRef.current = {
@@ -560,15 +559,11 @@ function StreamingRoomContent() {
       setTimeout(() => { syncLockRef.current = false; }, 1500);
       setStreamUrl(stream_url);
       setBilingualData((prev) => mergeRefreshedBilingualData(prev, bilingual_data, sameCut));
-      setIsManualRefreshing(false);
       setRoomStatus(prev => prev ? {
         ...prev,
         stream_url,
         ...(bilingual_data !== undefined ? { bilingual_data } : {}),
       } : prev);
-      if (reason === 'host_manual') {
-        showNotification(`🔄 ${t('sourceRefreshedNotice')}`);
-      }
     },
 
     onEpisodePlaylist: (metadata) => {
@@ -1719,24 +1714,6 @@ function StreamingRoomContent() {
                 {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Share2 className="h-3.5 w-3.5 text-gray-300" />}
                 <span className="hidden sm:inline">{copied ? t('copied') : t('share')}</span>
               </button>
-
-              {/* Host Manual Bilingual Source Switch */}
-              {isHost && isBilingualRoom && (
-                <button
-                  type="button"
-                  disabled={isManualRefreshing}
-                  onClick={() => {
-                    setIsManualRefreshing(true);
-                    emitRefreshStream({ reason: 'host_manual', force_different_provider: true });
-                    setTimeout(() => setIsManualRefreshing(false), 6000);
-                  }}
-                  title={isManualRefreshing ? t('refreshingBilingualSource') : t('refreshBilingualSource')}
-                  className="flex items-center gap-1.5 p-1.5 sm:px-2.5 sm:py-1 rounded-lg text-xs border bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300 border-cyan-500/30 transition-all shrink-0 active:scale-95 font-medium disabled:opacity-50"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${isManualRefreshing ? 'animate-spin' : ''}`} />
-                  <span className="hidden md:inline">{isManualRefreshing ? t('refreshingBilingualSource') : t('refreshBilingualSource')}</span>
-                </button>
-              )}
 
               {/* Host Playback Sync Toggle */}
               {isHost && (

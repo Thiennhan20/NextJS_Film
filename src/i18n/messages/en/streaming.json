@@ -262,9 +262,6 @@
     "confirmKick": "Remove",
     "kickUserTitle": "Remove Member",
     "bilingualBadge": "Bilingual",
-    "refreshBilingualSource": "Switch Source",
-    "refreshingBilingualSource": "Switching...",
-    "sourceRefreshedNotice": "Switched to a fresh bilingual stream",
     "resolvingEpisode": "Loading bilingual episode..."
   }
 }

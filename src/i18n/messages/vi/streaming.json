@@ -262,9 +262,6 @@
     "confirmKick": "Mời rời phòng",
     "kickUserTitle": "Mời thành viên rời phòng",
     "bilingualBadge": "Song ngữ",
-    "refreshBilingualSource": "Đổi nguồn",
-    "refreshingBilingualSource": "Đang đổi...",
-    "sourceRefreshedNotice": "Đã chuyển sang luồng song ngữ mới",
     "resolvingEpisode": "Đang tải tập song ngữ..."
   }
 }
