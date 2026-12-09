@@ -262,6 +262,10 @@
     "confirmKick": "Mời rời phòng",
     "kickUserTitle": "Mời thành viên rời phòng",
     "bilingualBadge": "Song ngữ",
-    "resolvingEpisode": "Đang tải tập song ngữ..."
+    "resolvingEpisode": "Đang tải tập song ngữ...",
+    "hostLeftPlaybackLocked": "Chủ phòng {host} đã rời phòng — trình phát đã tạm dừng",
+    "hostReturnedNotice": "Chủ phòng {host} đã quay lại phòng",
+    "hostAbsentTitle": "Chủ phòng đã rời phòng",
+    "hostAbsentDesc": "Trình phát đã dừng và tạm khóa. Video sẽ mở khóa lại khi chủ phòng quay lại."
   }
 }

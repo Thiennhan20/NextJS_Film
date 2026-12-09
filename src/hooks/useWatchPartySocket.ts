@@ -16,6 +16,7 @@ export interface RoomStatus {
   title: string;
   host_name: string;
   is_host: boolean;
+  host_online?: boolean;
   stream_url: string;
   has_password?: boolean;
   pin?: string;
@@ -68,6 +69,9 @@ export interface UserEvent {
   avatar?: string;
   member_count: number;
   is_host?: boolean;
+  host_online?: boolean;
+  position_sec?: number;
+  status?: RoomStatus['status'];
 }
 
 interface UseWatchPartySocketOptions {
@@ -397,8 +401,13 @@ export function useWatchPartySocket({
     socketRef.current?.emit('HOST_BUFFER_END', { position_sec: positionSec });
   }, []);
 
-  const emitLeaveRoom = useCallback(() => {
-    socketRef.current?.emit('LEAVE_ROOM');
+  const emitLeaveRoom = useCallback((positionSec?: number) => {
+    socketRef.current?.emit(
+      'LEAVE_ROOM',
+      typeof positionSec === 'number' && Number.isFinite(positionSec) && positionSec >= 0
+        ? { position_sec: positionSec }
+        : undefined
+    );
   }, []);
 
   return {

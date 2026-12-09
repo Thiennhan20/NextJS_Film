@@ -66,6 +66,7 @@ interface UseBilingualSourcesOptions {
   episode?: number;
   enabled?: boolean;
   savedMeta?: SavedBilingualMeta | null;
+  savedTime?: number;
   waitForSavedProgress?: boolean;
   preferQuickCheck?: boolean;
 }
@@ -77,6 +78,7 @@ export function useBilingualSources({
   episode = 1,
   enabled = true,
   savedMeta = null,
+  savedTime = 0,
   waitForSavedProgress = false,
   preferQuickCheck = false,
 }: UseBilingualSourcesOptions) {
@@ -87,6 +89,8 @@ export function useBilingualSources({
 
   const savedMetaRef = useRef<SavedBilingualMeta | null>(savedMeta);
   savedMetaRef.current = savedMeta;
+  const savedTimeRef = useRef<number>(savedTime);
+  savedTimeRef.current = savedTime;
   const savedMetaUrlKey = savedMeta?.rawUrl || '';
 
   const [state, setState] = useState<{
@@ -177,7 +181,14 @@ export function useBilingualSources({
             {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ type, tmdbId: cleanId, season: normSeason, episode: normEpisode, savedMeta: saved }),
+              body: JSON.stringify({
+                type,
+                tmdbId: cleanId,
+                season: normSeason,
+                episode: normEpisode,
+                savedMeta: saved,
+                savedTime: Math.max(0, Number(savedTimeRef.current) || 0),
+              }),
             },
             32_000
           );

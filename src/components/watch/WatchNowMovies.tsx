@@ -123,6 +123,7 @@ export default function WatchNowMovies({ movie }: WatchNowMoviesProps) {
     tmdbId: movie.id,
     enabled: isBilingualMode,
     savedMeta: hasLoadedSavedProgress && isBilingualMode ? (savedProgress?.bilingualMeta || null) : null,
+    savedTime: hasLoadedSavedProgress && isBilingualMode ? (savedProgress?.currentTime || 0) : 0,
     waitForSavedProgress: !isAuthChecked || !hasLoadedSavedProgress,
     preferQuickCheck: isBilingualMode && Boolean(savedProgress?.bilingualMeta?.rawUrl),
   });

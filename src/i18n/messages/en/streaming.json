@@ -262,6 +262,10 @@
     "confirmKick": "Remove",
     "kickUserTitle": "Remove Member",
     "bilingualBadge": "Bilingual",
-    "resolvingEpisode": "Loading bilingual episode..."
+    "resolvingEpisode": "Loading bilingual episode...",
+    "hostLeftPlaybackLocked": "Host {host} left the room — playback paused",
+    "hostReturnedNotice": "Host {host} returned to the room",
+    "hostAbsentTitle": "Host left the room",
+    "hostAbsentDesc": "Playback is paused and locked until the host returns."
   }
 }

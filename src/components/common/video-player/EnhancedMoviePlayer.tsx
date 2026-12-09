@@ -27,6 +27,12 @@ import useAuthStore from '@/store/useAuthStore';
 import { useTranslations } from 'next-intl';
 import type { AudioSettings } from '@/lib/audioUtils';
 import type { BilingualSubtitleSettings, BilingualSubDisplayMode, SavedBilingualMeta } from '@/lib/bilingual';
+import {
+  extractBufferedRanges,
+  findRecoverableBufferGapTarget,
+  shouldTriggerResumeHlsReload,
+} from '@/lib/hlsRecoveryUtils';
+import { resolvePlayerKeyboardAction } from '@/lib/watchPartyPlaybackLock';
 
 // ─── Types ────────────────────────────────────────────────────────
 type AvailableSpeed = 0.5 | 0.75 | 1 | 1.25 | 1.5 | 1.75 | 2;
@@ -143,6 +149,12 @@ export interface EnhancedMoviePlayerProps {
   onStreamExpired?: () => void;
   /** When true, swapping src mid-playback preserves paused state instead of forcing play */
   preservePlayStateOnSrcChange?: boolean;
+  /** When true (e.g., Watch Party host left room), stops and hard-locks all playback controls and shortcuts */
+  playbackLocked?: boolean;
+  /** Optional title rendered inside the player when playback is hard-locked */
+  playbackLockedTitle?: string;
+  /** Optional description rendered inside the player when playback is hard-locked */
+  playbackLockedDescription?: string;
 }
 
 // ─── Constants ────────────────────────────────────────────────────
@@ -648,10 +660,16 @@ function computeSizeAwareAutoCap(
 
 // ─── Component ────────────────────────────────────────────────────
 const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProps>(
-  ({ src, poster, autoPlay = false, onError, movieId, server, audio, title, season, episode, isTVShow = false, userId, viewerMode = false, onToggleChat, isStreamingRoom = false, fullscreenTarget, hostHasPlayed = false, chatUnreadCount = 0, waitingForHost = false, waitReason, onVideoEnded, endOverlay, watchUrl, cleanHlsInBrowser = false, latestWatchUrl, savedDuration, savedTime, savedWatchUrl, onUpdateSource, onSkipUpdateSource, hasLoadedSavedProgress, audioSettings, onAudioSettingsChange, onTogglePlaylist, showPlaylist = false, externalSubtitles, subtitleOverlay, disableNativeSubtitles = false, nativeBilingualCues, enableQualityMenu = false, externalQualityOptions, activeExternalQualityIndex, onExternalQualityChange, bilingualSubtitleSettings, subMode, bilingualMeta, originalLanguage, onStreamExpired, preservePlayStateOnSrcChange = false }, ref) => {
+  ({ src, poster, autoPlay = false, onError, movieId, server, audio, title, season, episode, isTVShow = false, userId, viewerMode = false, onToggleChat, isStreamingRoom = false, fullscreenTarget, hostHasPlayed = false, chatUnreadCount = 0, waitingForHost = false, waitReason, onVideoEnded, endOverlay, watchUrl, cleanHlsInBrowser = false, latestWatchUrl, savedDuration, savedTime, savedWatchUrl, onUpdateSource, onSkipUpdateSource, hasLoadedSavedProgress, audioSettings, onAudioSettingsChange, onTogglePlaylist, showPlaylist = false, externalSubtitles, subtitleOverlay, disableNativeSubtitles = false, nativeBilingualCues, enableQualityMenu = false, externalQualityOptions, activeExternalQualityIndex, onExternalQualityChange, bilingualSubtitleSettings, subMode, bilingualMeta, originalLanguage, onStreamExpired, preservePlayStateOnSrcChange = false, playbackLocked = false, playbackLockedTitle, playbackLockedDescription }, ref) => {
     const innerRef = useRef<HTMLVideoElement>(null);
     const hlsRef = useRef<Hls | null>(null);
     const innerContainerRef = useRef<HTMLDivElement>(null);
+    const effectiveViewerMode = Boolean(viewerMode || playbackLocked);
+    const isPlayActionBlocked = Boolean(playbackLocked || (viewerMode && !hostHasPlayed));
+    const playbackLockedRef = useRef(Boolean(playbackLocked));
+    playbackLockedRef.current = Boolean(playbackLocked);
+    const isPlayActionBlockedRef = useRef(isPlayActionBlocked);
+    isPlayActionBlockedRef.current = isPlayActionBlocked;
     const onErrorRef = useRef(onError);
     onErrorRef.current = onError;
     const onStreamExpiredRef = useRef(onStreamExpired);
@@ -735,6 +753,9 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
     const getCurrentTimeSnapshot = useCallback(() => currentTimeValueRef.current, []);
     const setVideoElementRef = useCallback((node: HTMLVideoElement | null) => {
       (innerRef as React.MutableRefObject<HTMLVideoElement | null>).current = node;
+      if (node && playbackLockedRef.current && !node.paused) {
+        node.pause();
+      }
       if (typeof ref === "function") ref(node);
       else if (ref && typeof ref === "object") (ref as React.MutableRefObject<HTMLVideoElement | null>).current = node;
     }, [ref]);
@@ -930,6 +951,9 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
     const resumeCheckIntervalRef = useRef<NodeJS.Timeout | null>(null);
     const lastResumeTargetRef = useRef<number>(0);
     const hasCheckedResumeRef = useRef(false);
+    const isFragLoadingRef = useRef(false);
+    const confirmedDeadFragAtRef = useRef(0);
+    const gapSkipTimestampsRef = useRef<number[]>([]);
     const [isAndroid, setIsAndroid] = useState(false);
     const [isPiPActive, setIsPiPActive] = useState(false);
     const [isPiPSupported, setIsPiPSupported] = useState(false);
@@ -1343,6 +1367,34 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       let frameWatchAnchor: { time: number; frames: number; triggered: boolean } | null = null;
       let stallsAtMinLevel = 0;
       let smoothProgressAnchorTime = -1;
+      isFragLoadingRef.current = false;
+      confirmedDeadFragAtRef.current = 0;
+      gapSkipTimestampsRef.current = [];
+
+      const trySkipConfirmedDeadGap = () => {
+        const now = Date.now();
+        if (now - confirmedDeadFragAtRef.current > 30_000) return false;
+        const recentSkips = gapSkipTimestampsRef.current.filter((t) => now - t < 60_000);
+        gapSkipTimestampsRef.current = recentSkips;
+        const lastSkipAt = recentSkips.length > 0 ? recentSkips[recentSkips.length - 1] : 0;
+        if (recentSkips.length >= 2 || (lastSkipAt > 0 && now - lastSkipAt < 10_000)) {
+          return false;
+        }
+        const target = findRecoverableBufferGapTarget({
+          currentTime: video.currentTime || 0,
+          bufferedRanges: extractBufferedRanges(video.buffered),
+        });
+        if (target === null) return false;
+        gapSkipTimestampsRef.current = [...recentSkips, now];
+        pendingSeekRef.current = target;
+        lastSeekTimestampRef.current = now;
+        stallsAtMinLevel = 0;
+        video.currentTime = target;
+        if (!playbackLockedRef.current) {
+          video.play().catch(() => {});
+        }
+        return true;
+      };
 
       const rollbackCrossCodecToAuto = (badLevelIndex?: number) => {
         if (!enableQualityMenuRef.current || cancelled) return;
@@ -1366,6 +1418,15 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       };
 
       const applyResumeOrAutoplay = () => {
+        if (playbackLockedRef.current) {
+          if (targetResumeTime > 0) {
+            pendingSeekRef.current = targetResumeTime;
+            video.currentTime = targetResumeTime;
+            emitCurrentTime(targetResumeTime);
+          }
+          if (!video.paused) video.pause();
+          return;
+        }
         if (targetResumeTime > 0) {
           pendingSeekRef.current = targetResumeTime;
           video.currentTime = targetResumeTime;
@@ -1675,7 +1736,16 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
             }
           });
 
+          hls.on(Hls.Events.FRAG_LOADING, () => {
+            isFragLoadingRef.current = true;
+          });
+
+          hls.on(Hls.Events.FRAG_LOAD_EMERGENCY_ABORTED, () => {
+            isFragLoadingRef.current = false;
+          });
+
           hls.on(Hls.Events.FRAG_LOADED, () => {
+            isFragLoadingRef.current = false;
             // Fragment loaded successfully — reset consecutive error counters
             consecutiveFragErrors = 0;
             consecutiveFragRestarts = 0;
@@ -1742,6 +1812,27 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
             // ── Non-fatal error handling ──
             if (!data.fatal) {
               const nonFatalHttpCode = Number(data.response?.code || 0);
+              if (
+                data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR ||
+                data.details === Hls.ErrorDetails.FRAG_LOAD_TIMEOUT ||
+                data.details === Hls.ErrorDetails.KEY_LOAD_ERROR ||
+                data.details === Hls.ErrorDetails.KEY_LOAD_TIMEOUT
+              ) {
+                isFragLoadingRef.current = false;
+              }
+              if (
+                data.details === Hls.ErrorDetails.FRAG_PARSING_ERROR ||
+                data.details === Hls.ErrorDetails.FRAG_GAP ||
+                (data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR &&
+                  (nonFatalHttpCode === 404 || nonFatalHttpCode === 410 || nonFatalHttpCode === 502))
+              ) {
+                confirmedDeadFragAtRef.current = Date.now();
+              }
+              if (data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR) {
+                if (trySkipConfirmedDeadGap()) {
+                  return;
+                }
+              }
               const isDeadSingleLevelFrag =
                 (data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR ||
                   data.details === Hls.ErrorDetails.KEY_LOAD_ERROR) &&
@@ -1953,6 +2044,10 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         // Delay showing spinner — if canplay/timeupdate fires within BUFFERING_DEBOUNCE_MS, skip it
         bufferingDebounceRef.current = setTimeout(() => {
           bufferingDebounceRef.current = null;
+          if (trySkipConfirmedDeadGap()) {
+            setIsBuffering(false);
+            return;
+          }
           setIsBuffering(true);
 
           // ── Reactive quality drop: track stall timestamps ──
@@ -2053,7 +2148,16 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         userSeekingRef.current = false;
         // When HLS finishes seeking, the next timeupdate will calibrate the offset
       };
-      const onPlay = () => { setIsPlaying(true); setIsEnded(false); };
+      const onPlay = () => {
+        if (playbackLockedRef.current) {
+          if (!video.paused) video.pause();
+          setIsPlaying(false);
+          setIsBuffering(false);
+          return;
+        }
+        setIsPlaying(true);
+        setIsEnded(false);
+      };
       const onPause = () => { setIsPlaying(false); setIsBuffering(false); setIsSeeking(false); };
       const onEnded = () => { setIsPlaying(false); setIsEnded(true); onVideoEnded?.(); };
       const onEnterPiP = () => setIsPiPActive(true);
@@ -2115,6 +2219,9 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         if (qualityRecoveryTimer.current) { clearTimeout(qualityRecoveryTimer.current); qualityRecoveryTimer.current = null; }
         forcedQualityLevel.current = null;
         stallTimestamps.current = [];
+        isFragLoadingRef.current = false;
+        confirmedDeadFragAtRef.current = 0;
+        gapSkipTimestampsRef.current = [];
         syncAudioTracksRef.current = null;
         if (hls) hls.destroy();
         hlsRef.current = null;
@@ -2375,9 +2482,15 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
           const hasSeekDrift = Math.abs(rawTime - target) > 5;
           const canReloadHls = Boolean(hlsRef.current) &&
             video.readyState >= 1 &&
-            (hasSeekDrift || stagnantRetries >= 5) &&
-            hlsReloadAttempts < RESUME_HLS_RELOAD_MAX_ATTEMPTS &&
-            now - lastHlsReloadAt >= Math.max(RESUME_HLS_RELOAD_INTERVAL_MS, 4000);
+            shouldTriggerResumeHlsReload({
+              isFragmentActivelyLoading: isFragLoadingRef.current,
+              hasSeekDrift,
+              stagnantRetries,
+              hlsReloadAttempts,
+              maxAttempts: RESUME_HLS_RELOAD_MAX_ATTEMPTS,
+              elapsedSinceLastReloadMs: now - lastHlsReloadAt,
+              minIntervalMs: Math.max(RESUME_HLS_RELOAD_INTERVAL_MS, 6000),
+            });
 
           if (canReloadHls) {
             hlsReloadAttempts += 1;
@@ -2544,7 +2657,13 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
 
         if (isStuck) {
           finish();
-          setResumeStuckNotice(true);
+          if (enableQualityMenuRef.current && hlsRef.current && onErrorRef.current) {
+            onErrorRef.current();
+            hlsRef.current.destroy();
+            hlsRef.current = null;
+          } else {
+            setResumeStuckNotice(true);
+          }
         }
       }, RESUME_STUCK_NOTICE_DELAY_MS);
 
@@ -2843,12 +2962,20 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
 
     // ─── Handlers ───────────────────────────────────────────
     const togglePlay = useCallback(() => {
+      if (playbackLockedRef.current || isPlayActionBlockedRef.current) {
+        const lockedVideo = getVideo(ref, innerRef);
+        if (playbackLockedRef.current && lockedVideo && !lockedVideo.paused) {
+          lockedVideo.pause();
+        }
+        return;
+      }
       const v = getVideo(ref, innerRef);
       if (!v) return;
       if (v.paused) v.play().catch(() => { }); else v.pause();
     }, [ref]);
 
     const handleReplay = useCallback(() => {
+      if (playbackLockedRef.current || isPlayActionBlockedRef.current) return;
       const v = getVideo(ref, innerRef);
       if (!v) return;
       pendingSeekRef.current = 0;
@@ -2856,10 +2983,11 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
     }, [ref]);
 
     const changeSpeed = useCallback((s: AvailableSpeed) => {
+      if (playbackLockedRef.current || viewerMode) return;
       const v = getVideo(ref, innerRef);
       if (!v) return;
       v.playbackRate = s; setSpeed(s); setShowSettings(false);
-    }, [ref]);
+    }, [ref, viewerMode]);
 
     const changeQuality = useCallback((level: number) => {
       const hls = hlsRef.current;
@@ -2930,7 +3058,15 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       try {
         if (typeof document !== 'undefined' && document.pictureInPictureElement) {
           await document.exitPictureInPicture();
-        } else if (typeof document !== 'undefined' && document.pictureInPictureEnabled && !ve.disablePictureInPicture && ve.requestPictureInPicture) {
+          return;
+        }
+        if (playbackLockedRef.current) {
+          if (ve.webkitSetPresentationMode && ve.webkitPresentationMode === 'picture-in-picture') {
+            ve.webkitSetPresentationMode('inline');
+          }
+          return;
+        }
+        if (typeof document !== 'undefined' && document.pictureInPictureEnabled && !ve.disablePictureInPicture && ve.requestPictureInPicture) {
           await ve.requestPictureInPicture();
         } else if (ve.webkitSetPresentationMode) {
           const mode = ve.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture';
@@ -3025,32 +3161,60 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
     useEffect(() => {
       const handler = (e: KeyboardEvent) => {
         if (!innerContainerRef.current) return;
-        if (!controlsReady || resumeSeekPending || showUpdatePopup) return; // Block keyboard when resume popup, seek pending, or update popup is showing
-        const target = e.target as HTMLElement;
-        if (target?.tagName === "INPUT" || target?.tagName === "TEXTAREA" || target?.isContentEditable) return;
-        // When end overlay is showing, only allow fullscreen toggle and escape
-        if (hasEndOverlay) {
-          switch (e.key.toLowerCase()) {
-            case "f": toggleFullscreen(); break;
-            case "escape":
-              if (showSettings) setShowSettings(false);
-              else if (showSubMenu) setShowSubMenu(false);
-              else if (isPseudoFullscreen) setIsPseudoFullscreen(false);
-              break;
+        const target = e.target as HTMLElement | null;
+        const action = resolvePlayerKeyboardAction({
+          key: e.key,
+          code: e.code,
+          targetTagName: target?.tagName,
+          isContentEditable: target?.isContentEditable,
+          playbackLocked: Boolean(playbackLocked),
+          effectiveViewerMode,
+          isPlayActionBlocked,
+          controlsReady,
+          resumeSeekPending,
+          showUpdatePopup,
+          hasEndOverlay,
+        });
+
+        if (action === 'ignore') return;
+        if (action === 'block') {
+          e.preventDefault();
+          e.stopPropagation();
+          if (playbackLockedRef.current) {
+            const v = getVideo(ref, innerRef);
+            if (v && !v.paused) v.pause();
           }
           return;
         }
-        switch (e.key.toLowerCase()) {
-          case " ": case "k": e.preventDefault(); togglePlay(); break;
-          case "arrowright":
-            if (!viewerMode) { const v = getVideo(ref, innerRef); if (v) { v.currentTime = Math.min(v.currentTime + 10, v.duration || v.currentTime + 10); emitCurrentTime(Math.min((v.currentTime || 0) - timeOffsetRef.current, duration || Infinity)); } }
+
+        switch (action) {
+          case 'toggle_play':
+            e.preventDefault();
+            togglePlay();
             break;
-          case "arrowleft":
-            if (!viewerMode) { const v = getVideo(ref, innerRef); if (v) { v.currentTime = Math.max(v.currentTime - 10, 0); emitCurrentTime(Math.max((v.currentTime || 0) - timeOffsetRef.current, 0)); } }
+          case 'seek_forward': {
+            const v = getVideo(ref, innerRef);
+            if (v) {
+              v.currentTime = Math.min(v.currentTime + 10, v.duration || v.currentTime + 10);
+              emitCurrentTime(Math.min((v.currentTime || 0) - timeOffsetRef.current, duration || Infinity));
+            }
             break;
-          case "f": toggleFullscreen(); break;
-          case "m": toggleMute(); break;
-          case "escape":
+          }
+          case 'seek_back': {
+            const v = getVideo(ref, innerRef);
+            if (v) {
+              v.currentTime = Math.max(v.currentTime - 10, 0);
+              emitCurrentTime(Math.max((v.currentTime || 0) - timeOffsetRef.current, 0));
+            }
+            break;
+          }
+          case 'fullscreen':
+            toggleFullscreen();
+            break;
+          case 'mute':
+            toggleMute();
+            break;
+          case 'escape':
             if (showSettings) setShowSettings(false);
             else if (showSubMenu) setShowSubMenu(false);
             else if (isPseudoFullscreen) setIsPseudoFullscreen(false);
@@ -3059,7 +3223,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       };
       window.addEventListener("keydown", handler);
       return () => window.removeEventListener("keydown", handler);
-    }, [togglePlay, toggleFullscreen, toggleMute, ref, viewerMode, controlsReady, resumeSeekPending, duration, hasEndOverlay, showUpdatePopup, emitCurrentTime, isPseudoFullscreen, showSettings, showSubMenu]);
+    }, [togglePlay, toggleFullscreen, toggleMute, ref, playbackLocked, effectiveViewerMode, isPlayActionBlocked, controlsReady, resumeSeekPending, duration, hasEndOverlay, showUpdatePopup, emitCurrentTime, isPseudoFullscreen, showSettings, showSubMenu]);
 
     const updateSeekPreview = useCallback((time: number, force = false) => {
       seekPositionRef.current = time;
@@ -3071,10 +3235,15 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
     }, [emitCurrentTime]);
 
     const beginUserSeek = useCallback(() => {
+      if (playbackLockedRef.current || viewerMode) return;
       userSeekingRef.current = true;
-    }, []);
+    }, [viewerMode]);
 
     const finishUserSeek = useCallback(() => {
+      if (playbackLockedRef.current || viewerMode) {
+        userSeekingRef.current = false;
+        return;
+      }
       const v = getVideo(ref, innerRef);
       if (v && duration > 0) {
         pendingSeekRef.current = seekPositionRef.current;
@@ -3082,7 +3251,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         updateSeekPreview(seekPositionRef.current, true);
       }
       userSeekingRef.current = false;
-    }, [duration, ref, updateSeekPreview]);
+    }, [duration, ref, updateSeekPreview, viewerMode]);
 
     const hasExternalQualities = useMemo(
       () =>
@@ -3113,6 +3282,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
 
     // ─── Seek helper (guard duration) ───────────────────────
     const seekTo = useCallback((pct: number) => {
+      if (playbackLockedRef.current || viewerMode) return;
       if (!duration || !isFinite(duration) || duration === 0) return;
       const v = getVideo(ref, innerRef);
       if (!v) return;
@@ -3121,7 +3291,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       userSeekingRef.current = true;
       v.currentTime = time;
       updateSeekPreview(time, true);
-    }, [duration, ref, updateSeekPreview]);
+    }, [duration, ref, updateSeekPreview, viewerMode]);
 
     // ─── Track whether controls were visible when pointer went down ──
     const controlsVisibleOnPointerDownRef = useRef(false);
@@ -3135,7 +3305,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
     const handleVideoAreaClick = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
       const target = e.target as HTMLElement;
       if (target.closest('button') || target.closest('input') || target.closest('[data-no-toggle]') || target.closest('[data-controls-bar]')) return;
-      if (viewerMode) return;
+      if (effectiveViewerMode) return;
       if (!controlsReady || resumeSeekPending) return;
       if (hasEndOverlay) return;
       // If edge-hold was just active, skip this click
@@ -3160,17 +3330,18 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
           clickTimerRef.current = null;
         }, 300);
       }
-    }, [viewerMode, controlsReady, resumeSeekPending, hasEndOverlay, toggleFullscreen, togglePlay]);
+    }, [effectiveViewerMode, controlsReady, resumeSeekPending, hasEndOverlay, toggleFullscreen, togglePlay]);
 
     // ─── Edge hold 2x speed ─────────────────────────────────
     const handleEdgeHoldStart = useCallback((clientX: number, containerRect: DOMRect) => {
-      if (viewerMode || !controlsReady || resumeSeekPending || hasEndOverlay) return;
+      if (effectiveViewerMode || !controlsReady || resumeSeekPending || hasEndOverlay) return;
       const relativeX = (clientX - containerRect.left) / containerRect.width;
       const side: 'left' | 'right' | null = relativeX <= 0.2 ? 'left' : relativeX >= 0.8 ? 'right' : null;
       if (!side) return;
 
       if (edgeHoldTimerRef.current) clearTimeout(edgeHoldTimerRef.current);
       edgeHoldTimerRef.current = setTimeout(() => {
+        if (playbackLockedRef.current || effectiveViewerMode) return;
         const v = getVideo(ref, innerRef);
         if (!v) return;
         edgeHoldActiveRef.current = true;
@@ -3180,7 +3351,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         // If paused, play temporarily for the fast-forward/rewind effect
         if (v.paused) v.play().catch(() => {});
       }, 500);
-    }, [viewerMode, controlsReady, resumeSeekPending, hasEndOverlay, ref]);
+    }, [effectiveViewerMode, controlsReady, resumeSeekPending, hasEndOverlay, ref]);
 
     const handleEdgeHoldEnd = useCallback(() => {
       if (edgeHoldTimerRef.current) { clearTimeout(edgeHoldTimerRef.current); edgeHoldTimerRef.current = null; }
@@ -3199,6 +3370,94 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         if (clickTimerRef.current) clearTimeout(clickTimerRef.current);
       };
     }, []);
+
+    // Ironclad DOM/PiP/MediaSession lock when host is absent or room closed
+    useEffect(() => {
+      const video = getVideo(ref, innerRef) as (HTMLVideoElement & {
+        disablePictureInPicture?: boolean;
+        webkitPresentationMode?: string;
+        webkitSetPresentationMode?: (mode: string) => void;
+        webkitDisplayingFullscreen?: boolean;
+        webkitExitFullscreen?: () => void;
+      }) | null;
+
+      if (!playbackLocked) {
+        if (video) {
+          video.disablePictureInPicture = false;
+        }
+        return;
+      }
+
+      if (clickTimerRef.current) {
+        clearTimeout(clickTimerRef.current);
+        clickTimerRef.current = null;
+      }
+      handleEdgeHoldEnd();
+      setIsPlaying(false);
+      setIsBuffering(false);
+      setIsSeeking(false);
+
+      if (video) {
+        if (!video.paused) video.pause();
+        video.disablePictureInPicture = true;
+
+        if (typeof document !== 'undefined' && document.pictureInPictureElement === video) {
+          document.exitPictureInPicture().catch(() => {});
+        }
+        if (video.webkitPresentationMode === 'picture-in-picture' && video.webkitSetPresentationMode) {
+          try {
+            video.webkitSetPresentationMode('inline');
+          } catch {}
+        }
+        if (video.webkitDisplayingFullscreen && video.webkitExitFullscreen) {
+          try {
+            video.webkitExitFullscreen();
+          } catch {}
+        }
+      }
+
+      const enforceLockPause = () => {
+        if (!playbackLockedRef.current || !video) return;
+        if (!video.paused) video.pause();
+        setIsPlaying(false);
+        setIsBuffering(false);
+      };
+
+      if (video) {
+        video.addEventListener('play', enforceLockPause, true);
+        video.addEventListener('playing', enforceLockPause, true);
+      }
+
+      const blockedMediaActions: MediaSessionAction[] = ['play', 'pause', 'seekbackward', 'seekforward', 'seekto'];
+      const hasMediaSession = typeof navigator !== 'undefined' && 'mediaSession' in navigator;
+      if (hasMediaSession) {
+        try {
+          navigator.mediaSession.playbackState = 'paused';
+          for (const action of blockedMediaActions) {
+            navigator.mediaSession.setActionHandler(action, () => {
+              if (playbackLockedRef.current && video && !video.paused) {
+                video.pause();
+              }
+            });
+          }
+        } catch {}
+      }
+
+      return () => {
+        if (video) {
+          video.removeEventListener('play', enforceLockPause, true);
+          video.removeEventListener('playing', enforceLockPause, true);
+          video.disablePictureInPicture = false;
+        }
+        if (hasMediaSession) {
+          try {
+            for (const action of blockedMediaActions) {
+              navigator.mediaSession.setActionHandler(action, null);
+            }
+          } catch {}
+        }
+      };
+    }, [playbackLocked, ref, src, handleEdgeHoldEnd]);
 
     const hasBilingualSubModeToggle = Boolean(bilingualSubtitleSettings?.onSubModeChange);
     const activeBilingualSubMode: BilingualSubDisplayMode = bilingualSubtitleSettings?.subMode ?? subMode ?? 'both';
@@ -3237,6 +3496,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
           preload="auto"
           controls={false}
           controlsList="nodownload noplaybackrate noremoteplayback"
+          disablePictureInPicture={Boolean(playbackLocked)}
           disableRemotePlayback
           draggable={false}
           onContextMenu={(e) => e.preventDefault()}
@@ -3281,7 +3541,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
         ) : null}
 
         {/* Edge-hold 2x speed zones — invisible, left/right 20% of player */}
-        {!viewerMode && controlsReady && !resumeSeekPending && !hasEndOverlay && (
+        {!effectiveViewerMode && controlsReady && !resumeSeekPending && !hasEndOverlay && (
           <>
             {/* Left edge zone */}
             <div
@@ -3529,7 +3789,28 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
           </div>
         )}
 
-        {/* Center Play/Pause — hidden during resume popup or end overlay */}
+        {/* Center Play/Pause — replaced by lock overlay when hard-locked, hidden during resume popup or end overlay */}
+        {playbackLocked ? (
+          playbackLockedTitle ? (
+            <div
+              className="absolute inset-0 z-[7] flex items-center justify-center bg-black/60 backdrop-blur-[2px] px-4 pointer-events-auto"
+              data-no-toggle
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex flex-col items-center text-center max-w-sm rounded-2xl bg-gray-950/90 border border-white/10 px-5 py-4 shadow-2xl">
+                <div className="w-11 h-11 rounded-full bg-amber-500/15 border border-amber-400/30 flex items-center justify-center mb-2.5 text-amber-300">
+                  <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+                  </svg>
+                </div>
+                <p className="text-sm sm:text-base font-semibold text-white">{playbackLockedTitle}</p>
+                {playbackLockedDescription && (
+                  <p className="text-xs text-gray-300 mt-1 leading-relaxed">{playbackLockedDescription}</p>
+                )}
+              </div>
+            </div>
+          ) : null
+        ) : (
         <div className={`absolute inset-0 z-[7] flex items-center justify-center pointer-events-none ${!controlsReady || resumeSeekPending || hasEndOverlay ? 'hidden' : ''}`}>
           {!isPlaying ? (
             <div className="pointer-events-auto flex items-center gap-4">
@@ -3537,8 +3818,9 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
                 <>
                   {/* Rewind 10s */}
                   <button
-                    onClick={(e) => { e.stopPropagation(); if (viewerMode) return; const v = getVideo(ref, innerRef); if (v) { v.currentTime = Math.max(v.currentTime - 10, 0); emitCurrentTime(Math.max((v.currentTime || 0) - timeOffsetRef.current, 0)); } }}
-                    className={`flex items-center justify-center w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-white/15 hover:bg-white/25 text-white transition ${viewerMode ? 'opacity-40 cursor-not-allowed' : ''}`}
+                    onClick={(e) => { e.stopPropagation(); if (effectiveViewerMode) return; const v = getVideo(ref, innerRef); if (v) { v.currentTime = Math.max(v.currentTime - 10, 0); emitCurrentTime(Math.max((v.currentTime || 0) - timeOffsetRef.current, 0)); } }}
+                    disabled={effectiveViewerMode}
+                    className={`flex items-center justify-center w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-white/15 hover:bg-white/25 text-white transition ${effectiveViewerMode ? 'opacity-40 cursor-not-allowed' : ''}`}
                     aria-label="Rewind 10 seconds" title="Rewind 10 seconds"
                   >
                     <svg className="w-6 h-6 sm:w-7 sm:h-7" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -3548,12 +3830,13 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
 
                   {/* Play */}
                   <button
-                    onClick={(e) => { e.stopPropagation(); if (viewerMode && !hostHasPlayed) return; togglePlay(); }}
-                    className={`flex items-center justify-center w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-white/15 hover:bg-white/25 text-white transition ${viewerMode && !hostHasPlayed ? 'opacity-40 cursor-not-allowed' : ''}`}
-                    aria-label={viewerMode && !hostHasPlayed ? 'Waiting for host' : 'Play'}
-                    title={viewerMode && !hostHasPlayed ? 'Waiting for host to play' : 'Play'}
+                    onClick={(e) => { e.stopPropagation(); if (isPlayActionBlocked) return; togglePlay(); }}
+                    disabled={isPlayActionBlocked}
+                    className={`flex items-center justify-center w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-white/15 hover:bg-white/25 text-white transition ${isPlayActionBlocked ? 'opacity-40 cursor-not-allowed' : ''}`}
+                    aria-label={isPlayActionBlocked ? 'Waiting for host' : 'Play'}
+                    title={isPlayActionBlocked ? 'Waiting for host to play' : 'Play'}
                   >
-                    {viewerMode && !hostHasPlayed ? (
+                    {isPlayActionBlocked ? (
                       <svg className="w-7 h-7 sm:w-9 sm:h-9 animate-pulse" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
                     ) : waitingForHost && waitReason === 'host_paused' ? (
                       /* Host paused: show Pause icon ⏸️ instead of spinning loader */
@@ -3576,8 +3859,9 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
 
                   {/* Forward 10s */}
                   <button
-                    onClick={(e) => { e.stopPropagation(); if (viewerMode) return; const v = getVideo(ref, innerRef); if (v) { v.currentTime = Math.min(v.currentTime + 10, v.duration || v.currentTime + 10); emitCurrentTime(Math.min((v.currentTime || 0) - timeOffsetRef.current, duration || Infinity)); } }}
-                    className={`flex items-center justify-center w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-white/15 hover:bg-white/25 text-white transition ${viewerMode ? 'opacity-40 cursor-not-allowed' : ''}`}
+                    onClick={(e) => { e.stopPropagation(); if (effectiveViewerMode) return; const v = getVideo(ref, innerRef); if (v) { v.currentTime = Math.min(v.currentTime + 10, v.duration || v.currentTime + 10); emitCurrentTime(Math.min((v.currentTime || 0) - timeOffsetRef.current, duration || Infinity)); } }}
+                    disabled={effectiveViewerMode}
+                    className={`flex items-center justify-center w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-white/15 hover:bg-white/25 text-white transition ${effectiveViewerMode ? 'opacity-40 cursor-not-allowed' : ''}`}
                     aria-label="Forward 10 seconds" title="Forward 10 seconds"
                   >
                     <svg className="w-6 h-6 sm:w-7 sm:h-7" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -3587,7 +3871,13 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
                 </>
               )}
               {isEnded && (
-                <button onClick={handleReplay} className="flex items-center justify-center w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-white/15 hover:bg-white/25 text-white transition" aria-label="Replay" title="Replay">
+                <button
+                  onClick={(e) => { e.stopPropagation(); if (isPlayActionBlocked) return; handleReplay(); }}
+                  disabled={isPlayActionBlocked}
+                  className={`flex items-center justify-center w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-white/15 hover:bg-white/25 text-white transition ${isPlayActionBlocked ? 'opacity-40 cursor-not-allowed' : ''}`}
+                  aria-label="Replay"
+                  title="Replay"
+                >
                   <svg className="w-8 h-8 sm:w-10 sm:h-10" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" /></svg>
                 </button>
               )}
@@ -3596,8 +3886,9 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
             <div className={`flex items-center gap-4 ${showControls ? 'pointer-events-auto' : 'pointer-events-none'}`}>
               {/* Rewind 10s */}
               <button
-                onClick={(e) => { e.stopPropagation(); if (viewerMode) return; const v = getVideo(ref, innerRef); if (v) { v.currentTime = Math.max(v.currentTime - 10, 0); emitCurrentTime(Math.max((v.currentTime || 0) - timeOffsetRef.current, 0)); } }}
-                className={`flex items-center justify-center w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-transparent hover:bg-white/10 text-white transition ${showControls ? 'opacity-100' : 'opacity-0'} ${viewerMode ? 'opacity-40 cursor-not-allowed' : ''}`}
+                onClick={(e) => { e.stopPropagation(); if (effectiveViewerMode) return; const v = getVideo(ref, innerRef); if (v) { v.currentTime = Math.max(v.currentTime - 10, 0); emitCurrentTime(Math.max((v.currentTime || 0) - timeOffsetRef.current, 0)); } }}
+                disabled={effectiveViewerMode}
+                className={`flex items-center justify-center w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-transparent hover:bg-white/10 text-white transition ${showControls ? 'opacity-100' : 'opacity-0'} ${effectiveViewerMode ? 'opacity-40 cursor-not-allowed' : ''}`}
                 aria-label="Rewind 10 seconds" title="Rewind 10 seconds"
               >
                 <svg className="w-6 h-6 sm:w-7 sm:h-7" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -3607,8 +3898,9 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
 
               {/* Pause */}
               <button
-                onClick={togglePlay}
-                className={`flex items-center justify-center w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-transparent hover:bg-white/10 text-white transition ${showControls ? 'opacity-100' : 'opacity-0'}`}
+                onClick={(e) => { e.stopPropagation(); if (isPlayActionBlocked) return; togglePlay(); }}
+                disabled={isPlayActionBlocked}
+                className={`flex items-center justify-center w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-transparent hover:bg-white/10 text-white transition ${showControls ? 'opacity-100' : 'opacity-0'} ${isPlayActionBlocked ? 'opacity-40 cursor-not-allowed' : ''}`}
                 aria-label="Pause" title="Pause"
               >
                 <PauseIcon className="w-8 h-8 sm:w-10 sm:h-10" />
@@ -3616,8 +3908,9 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
 
               {/* Forward 10s */}
               <button
-                onClick={(e) => { e.stopPropagation(); if (viewerMode) return; const v = getVideo(ref, innerRef); if (v) { v.currentTime = Math.min(v.currentTime + 10, v.duration || v.currentTime + 10); emitCurrentTime(Math.min((v.currentTime || 0) - timeOffsetRef.current, duration || Infinity)); } }}
-                className={`flex items-center justify-center w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-transparent hover:bg-white/10 text-white transition ${showControls ? 'opacity-100' : 'opacity-0'} ${viewerMode ? 'opacity-40 cursor-not-allowed' : ''}`}
+                onClick={(e) => { e.stopPropagation(); if (effectiveViewerMode) return; const v = getVideo(ref, innerRef); if (v) { v.currentTime = Math.min(v.currentTime + 10, v.duration || v.currentTime + 10); emitCurrentTime(Math.min((v.currentTime || 0) - timeOffsetRef.current, duration || Infinity)); } }}
+                disabled={effectiveViewerMode}
+                className={`flex items-center justify-center w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-transparent hover:bg-white/10 text-white transition ${showControls ? 'opacity-100' : 'opacity-0'} ${effectiveViewerMode ? 'opacity-40 cursor-not-allowed' : ''}`}
                 aria-label="Forward 10 seconds" title="Forward 10 seconds"
               >
                 <svg className="w-6 h-6 sm:w-7 sm:h-7" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -3627,6 +3920,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
             </div>
           )}
         </div>
+        )}
 
         {/* Controls bar */}
         <div
@@ -3648,7 +3942,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
             getTimeSnapshot={getCurrentTimeSnapshot}
             active={showControls}
             duration={duration}
-            viewerMode={viewerMode}
+            viewerMode={effectiveViewerMode}
             onSeekTo={seekTo}
             onBeginSeek={beginUserSeek}
             onUpdateSeekPreview={updateSeekPreview}
@@ -3657,7 +3951,12 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
 
           <div className="flex items-center justify-between gap-1.5 sm:gap-2">
             <div className="flex items-center gap-1.5 sm:gap-2">
-              <button onClick={(e) => { e.stopPropagation(); if (viewerMode && !hostHasPlayed) return; togglePlay(); }} className={`p-1.5 sm:p-2 rounded bg-white/10 hover:bg-white/20 text-white ${viewerMode && !hostHasPlayed ? 'opacity-40 cursor-not-allowed' : ''}`} aria-label={isPlaying ? "Pause" : "Play"}>
+              <button
+                onClick={(e) => { e.stopPropagation(); if (isPlayActionBlocked) return; togglePlay(); }}
+                disabled={isPlayActionBlocked}
+                className={`p-1.5 sm:p-2 rounded bg-white/10 hover:bg-white/20 text-white ${isPlayActionBlocked ? 'opacity-40 cursor-not-allowed' : ''}`}
+                aria-label={isPlaying ? "Pause" : "Play"}
+              >
                 {isPlaying ? <PauseIcon className="w-4 h-4 sm:w-5 sm:h-5" /> : <PlayIcon className="w-4 h-4 sm:w-5 sm:h-5" />}
               </button>
 
@@ -3786,13 +4085,13 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
                 onSpeedChange={handleSettingsSpeedChange}
                 onQualityChange={handleSettingsQualityChange}
                 onToggle={toggleSettings}
-                disabled={viewerMode && !bilingualSubtitleSettings}
-                disableSpeed={viewerMode}
+                disabled={effectiveViewerMode && !bilingualSubtitleSettings}
+                disableSpeed={effectiveViewerMode}
                 containerWidth={playerWidth}
                 containerHeight={playerHeight}
                 audioSettings={audioSettings}
                 onAudioSettingsChange={onAudioSettingsChange}
-                isPiPSupported={isPiPSupported}
+                isPiPSupported={isPiPSupported && !playbackLocked}
                 isPiPActive={isPiPActive}
                 onTogglePiP={requestPiP}
                 bilingualSubtitleSettings={bilingualSubtitleSettings}
@@ -3801,8 +4100,8 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
                 onAudioTrackChange={handleAudioTrackChange}
               />
 
-              {/* PiP on desktop control bar — only shown when supported */}
-              {isPiPSupported && (
+              {/* PiP on desktop control bar — only shown when supported and not locked */}
+              {isPiPSupported && !playbackLocked && (
                 <button
                   onClick={requestPiP}
                   className={`p-1.5 sm:p-2 rounded transition-all duration-200 hidden sm:inline-flex ${

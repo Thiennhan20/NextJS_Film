@@ -35,6 +35,7 @@ import {
   type RoomBilingualData,
 } from '@/lib/bilingualStreaming';
 import { useWatchPartySocket, type RoomStatus, type ChatMessage, type EpisodePlaylistItem } from '@/hooks/useWatchPartySocket';
+import { resolveWatchPartyLockState } from '@/lib/watchPartyPlaybackLock';
 import { RoomChatInput } from '@/components/streaming/RoomChatInput';
 import { RoomFloatingEmojis, type RoomFloatingEmojisRef } from '@/components/streaming/RoomFloatingEmojis';
 import { useTranslations } from 'next-intl';
@@ -132,6 +133,9 @@ function StreamingRoomContent() {
     return prepareHlsPlayerSource(streamUrl);
   }, [isBilingualRoom, streamUrl]);
   const [isHost, setIsHost] = useState(false);
+  const isHostRef = useRef(false);
+  isHostRef.current = isHost;
+  const [isHostPresent, setIsHostPresent] = useState(false);
   const [memberCount, setMemberCount] = useState(0);
   const [forceSync, setForceSync] = useState(true);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
@@ -149,6 +153,21 @@ function StreamingRoomContent() {
   const [isAtBottom, setIsAtBottom] = useState(true);
   const [hasNewMessage, setHasNewMessage] = useState(false);
   const [roomMembers, setRoomMembers] = useState<{ user_id: string; username: string; avatar?: string; is_host: boolean }[]>([]);
+  const isHostPresentRef = useRef(false);
+  const roomMembersRef = useRef<{ user_id: string; username: string; avatar?: string; is_host: boolean }[]>([]);
+  roomMembersRef.current = roomMembers;
+  const roomClosedRef = useRef(false);
+  roomClosedRef.current = roomClosed;
+  const { hostAbsent, playbackLocked } = resolveWatchPartyLockState({
+    isHost,
+    hasRoomStatus: roomStatus !== null,
+    isHostPresent,
+    roomClosed,
+    forceSync,
+    hostHasPlayed,
+  });
+  const playbackLockedRef = useRef(playbackLocked);
+  playbackLockedRef.current = playbackLocked;
   const [showMembers, setShowMembers] = useState(false);
   const [showInviteModal, setShowInviteModal] = useState(false);
   const [kickTargetUser, setKickTargetUser] = useState<{ user_id: string; username: string } | null>(null);
@@ -302,6 +321,26 @@ function StreamingRoomContent() {
     setTimeout(() => setNotification(''), 4000);
   }, []);
 
+  const forceStopVideo = useCallback(() => {
+    const video = videoRef.current as (HTMLVideoElement & {
+      webkitPresentationMode?: string;
+      webkitSetPresentationMode?: (mode: string) => void;
+    }) | null;
+    if (!video) return;
+    syncLockRef.current = true;
+    if (video.playbackRate !== 1.0) video.playbackRate = 1.0;
+    if (!video.paused) video.pause();
+    if (typeof document !== 'undefined' && document.pictureInPictureElement === video) {
+      document.exitPictureInPicture().catch(() => {});
+    }
+    if (video.webkitPresentationMode === 'picture-in-picture' && video.webkitSetPresentationMode) {
+      try {
+        video.webkitSetPresentationMode('inline');
+      } catch {}
+    }
+    setTimeout(() => { syncLockRef.current = false; }, 500);
+  }, []);
+
   const getStatusLabel = (status: RoomStatus['status']) => {
     switch (status) {
       case 'PLAYING':
@@ -413,6 +452,12 @@ function StreamingRoomContent() {
     },
 
     onRoomStatus: (status) => {
+      const hostOnline = typeof status.host_online === 'boolean'
+        ? status.host_online
+        : Boolean(status.is_host || status.members?.some(m => m.is_host));
+
+      isHostPresentRef.current = hostOnline;
+      setIsHostPresent(hostOnline);
       setRoomStatus(status);
       setIsHost(status.is_host);
       setMemberCount(status.member_count);
@@ -430,11 +475,19 @@ function StreamingRoomContent() {
       }
 
       // Sync members list — always prefer server-provided members
-      if (status.members && status.members.length > 0) {
+      if (status.members) {
+        roomMembersRef.current = status.members;
         setRoomMembers(status.members);
       }
 
-      // Apply initial position + auto-play if host is playing
+      if (!status.is_host && !hostOnline) {
+        forceStopVideo();
+        setHostHasPlayed(false);
+        setWaitingForHost(false);
+        setWaitReason(null);
+      }
+
+      // Apply initial position + auto-play if host is online and playing
       // Use timeout to let EnhancedMoviePlayer mount the video element
       setTimeout(() => {
         if (!videoRef.current) return;
@@ -442,8 +495,9 @@ function StreamingRoomContent() {
         if (status.position_sec > 0) {
           videoRef.current.currentTime = status.position_sec;
         }
-        // Auto-play for viewer when host is already playing
-        if (!status.is_host && status.status === 'PLAYING') {
+        if (!status.is_host && !isHostPresentRef.current) {
+          if (!videoRef.current.paused) videoRef.current.pause();
+        } else if (!status.is_host && status.status === 'PLAYING' && isHostPresentRef.current && !roomClosedRef.current) {
           setHostHasPlayed(true);
           videoRef.current.play().catch(() => {});
         }
@@ -463,6 +517,8 @@ function StreamingRoomContent() {
 
     onPlay: ({ position_sec }) => {
       if (!videoRef.current) return;
+      isHostPresentRef.current = true;
+      setIsHostPresent(true);
       setHostHasPlayed(true);
       setWaitingForHost(false);
       setWaitReason(null);
@@ -570,47 +626,99 @@ function StreamingRoomContent() {
       applyRoomMetadata(metadata);
     },
 
-    onUserJoined: ({ username, user_id, avatar, member_count, is_host: joinedIsHost }) => {
+    onUserJoined: ({ username, user_id, avatar, member_count, is_host: joinedIsHost, host_online }) => {
       setMemberCount(member_count);
-      showNotification(`👋 ${t('userJoined', { user: username })}`);
+      const hostJustReturned = !isHostPresentRef.current && (Boolean(joinedIsHost) || host_online === true);
+      if (joinedIsHost || host_online === true) {
+        isHostPresentRef.current = true;
+        setIsHostPresent(true);
+        setRoomStatus(prev => prev ? { ...prev, host_online: true } : prev);
+      }
+      const joinNotice = hostJustReturned
+        ? t('hostReturnedNotice', { host: username })
+        : t('userJoined', { user: username });
+      showNotification(`👋 ${joinNotice}`);
       setChatMessages(prev => [...prev, {
         user_id: 'system', username: t('systemUser'),
-        message: t('userJoined', { user: username }),
+        message: joinNotice,
         sent_at: new Date().toISOString(), type: 'system', systemKind: 'join',
       }]);
       // Update roomMembers — deduplicate by user_id
       setRoomMembers(prev => {
-        // Remove any existing entry with the same user_id (prevents duplicates)
         const filtered = prev.filter(m => m.user_id !== user_id);
-        return [...filtered, { user_id, username, avatar, is_host: !!joinedIsHost }];
+        const next = [...filtered, { user_id, username, avatar, is_host: !!joinedIsHost }];
+        roomMembersRef.current = next;
+        return next;
       });
     },
 
-    onUserLeft: ({ username, user_id, member_count }) => {
+    onUserLeft: ({ username, user_id, member_count, is_host: leftIsHostFlag, host_online, position_sec, status: nextStatus }) => {
       setMemberCount(member_count);
+      const leftWasHost = Boolean(leftIsHostFlag) || roomMembersRef.current.some(
+        m => String(m.user_id) === String(user_id) && m.is_host
+      );
+      const nextHostOnline = typeof host_online === 'boolean' ? host_online : !leftWasHost;
+
+      setRoomMembers(prev => {
+        const next = prev.filter(m => m.user_id !== user_id);
+        roomMembersRef.current = next;
+        return next;
+      });
+
+      if (leftWasHost || !nextHostOnline) {
+        isHostPresentRef.current = false;
+        setIsHostPresent(false);
+        setHostHasPlayed(false);
+        setWaitingForHost(false);
+        setWaitReason(null);
+        pendingRefreshResumeRef.current = null;
+        if (typeof position_sec === 'number' && Number.isFinite(position_sec)) {
+          hostPausePositionRef.current = position_sec;
+        }
+        forceStopVideo();
+        setRoomStatus(prev => prev ? {
+          ...prev,
+          status: nextStatus || 'PAUSED',
+          host_online: false,
+          ...(typeof position_sec === 'number' && Number.isFinite(position_sec) ? { position_sec } : {}),
+        } : prev);
+
+        const hostLeftNotice = t('hostLeftPlaybackLocked', { host: username });
+        showNotification(`🔒 ${hostLeftNotice}`);
+        setChatMessages(prev => [...prev, {
+          user_id: 'system', username: t('systemUser'),
+          message: hostLeftNotice,
+          sent_at: new Date().toISOString(), type: 'system', systemKind: 'leave',
+        }]);
+        return;
+      }
+
       showNotification(`🚪 ${t('userLeft', { user: username })}`);
       setChatMessages(prev => [...prev, {
         user_id: 'system', username: t('systemUser'),
         message: t('userLeft', { user: username }),
         sent_at: new Date().toISOString(), type: 'system', systemKind: 'leave',
       }]);
-      // Update roomMembers
-      setRoomMembers(prev => prev.filter(m => m.user_id !== user_id));
     },
 
     onKick: () => {
+      forceStopVideo();
       showNotification(t('removedFromRoom'));
       setTimeout(() => router.push('/streaming-lobby'), 3000);
     },
 
     onRoomClosed: ({ message }) => {
+      roomClosedRef.current = true;
       setRoomClosed(true);
+      forceStopVideo();
       showNotification(message);
       setTimeout(() => router.push('/streaming-lobby'), 5000);
     },
 
     onRoomExpired: ({ message }) => {
+      roomClosedRef.current = true;
       setRoomClosed(true);
+      forceStopVideo();
       showNotification(message);
       setTimeout(() => router.push('/streaming-lobby'), 5000);
     },
@@ -678,7 +786,7 @@ function StreamingRoomContent() {
       if (videoRef.current) {
         syncLockRef.current = true;
         videoRef.current.currentTime = position_sec;
-        if (roomStatus?.status === 'PLAYING') {
+        if (roomStatus?.status === 'PLAYING' && !playbackLockedRef.current && isHostPresentRef.current) {
           videoRef.current.play().catch(() => {});
         }
         setTimeout(() => { syncLockRef.current = false; }, 500);
@@ -907,6 +1015,10 @@ function StreamingRoomContent() {
         applyRoomMetadata(response.data || {});
         if (typeof response.data?.is_host === 'boolean') {
           setIsHost(response.data.is_host);
+          if (response.data.is_host) {
+            isHostPresentRef.current = true;
+            setIsHostPresent(true);
+          }
         }
       })
       .catch(() => {});
@@ -1084,7 +1196,7 @@ function StreamingRoomContent() {
       if (pending.pos > 0) {
         videoEl.currentTime = pending.pos;
       }
-      if (pending.wasPlaying) {
+      if (pending.wasPlaying && !playbackLockedRef.current && (isHostRef.current || isHostPresentRef.current)) {
         videoEl.play().catch(() => {});
       }
       setTimeout(() => { syncLockRef.current = false; }, 600);
@@ -1256,11 +1368,11 @@ function StreamingRoomContent() {
   // Emit LEAVE_ROOM on tab close / page refresh
   useEffect(() => {
     const handleBeforeUnload = () => {
-      emitLeaveRoom();
+      emitLeaveRoom(isHost && videoRef.current ? videoRef.current.currentTime : undefined);
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [emitLeaveRoom]);
+  }, [emitLeaveRoom, isHost]);
 
   // Track showChat in ref (for unread counting)
   useEffect(() => {
@@ -1534,7 +1646,10 @@ function StreamingRoomContent() {
             {/* Left: Back + Room ID + Desktop Host PIN */}
             <div className="flex items-center gap-1.5 sm:gap-3 min-w-0">
               <button
-                onClick={() => router.push('/streaming-lobby')}
+                onClick={() => {
+                  emitLeaveRoom(isHost && videoRef.current ? videoRef.current.currentTime : undefined);
+                  router.push('/streaming-lobby');
+                }}
                 className="flex items-center gap-1.5 p-1.5 sm:px-2.5 sm:py-1 text-gray-400 hover:text-yellow-400 hover:bg-white/[0.05] rounded-lg transition-all text-sm shrink-0 active:scale-95"
                 title={t('lobby')}
               >
@@ -1860,6 +1975,9 @@ function StreamingRoomContent() {
                   watchUrl={preparedStreamSource.watchUrl}
                   cleanHlsInBrowser={preparedStreamSource.cleanHlsInBrowser}
                   viewerMode={!isHost && forceSync}
+                  playbackLocked={playbackLocked}
+                  playbackLockedTitle={hostAbsent ? t('hostAbsentTitle') : undefined}
+                  playbackLockedDescription={hostAbsent ? t('hostAbsentDesc') : undefined}
                   hostHasPlayed={hostHasPlayed}
                   waitingForHost={waitingForHost}
                   waitReason={waitReason}
@@ -1894,7 +2012,7 @@ function StreamingRoomContent() {
 
               {/* Waiting notification pill */}
               <AnimatePresence>
-                {waitingForHost && !isHost && (
+                {waitingForHost && !isHost && !hostAbsent && (
                   <motion.div
                     initial={{ opacity: 0, y: -20 }}
                     animate={{ opacity: 1, y: 0 }}

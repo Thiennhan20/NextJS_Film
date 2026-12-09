@@ -209,6 +209,7 @@ export default function BilingualWatchPlayer(props: BilingualWatchPlayerProps) {
       key={currentCandidate.playableUrl}
       candidate={currentCandidate}
       preferences={candidatePreferences}
+      autoPlayAfterFailover={Boolean(failoverProgress.current)}
       savedTime={failoverProgress.current?.time ?? props.savedTime}
       savedDuration={failoverProgress.current?.duration ?? props.savedDuration}
       savedWatchUrl={failoverProgress.current?.url ?? props.savedWatchUrl}
@@ -226,13 +227,14 @@ export default function BilingualWatchPlayer(props: BilingualWatchPlayerProps) {
 
 type SourcePlaybackProps = BilingualWatchPlayerProps & {
   candidate: BilingualServerSlot | NonNullable<BilingualServerSlot['fallbacks']>[number];
+  autoPlayAfterFailover?: boolean;
   onFailure: (watchUrl: string) => void;
 };
 
 function BilingualSourcePlayback({ candidate, videoEl, preferences, subMode, position, onPositionChange,
   mediaId, type, season, episode, title, poster, selectedServer, userId, onVideoRef, audioSettings,
   onAudioSettingsChange, originalLanguage, onVideoEnded, endOverlay, savedTime, savedWatchUrl,
-  savedDuration, hasLoadedSavedProgress, onFailure }: SourcePlaybackProps) {
+  savedDuration, hasLoadedSavedProgress, autoPlayAfterFailover, onFailure }: SourcePlaybackProps) {
   const [selectedQualityUrl, setSelectedQualityUrl] = useState('');
   const viCandidates = useMemo(() => 'extraViSubs' in candidate && candidate.extraViSubs.length
     ? candidate.extraViSubs : candidate.viSub ? [candidate.viSub] : [], [candidate]);
@@ -396,7 +398,7 @@ function BilingualSourcePlayback({ candidate, videoEl, preferences, subMode, pos
       ref={onVideoRef}
       src={effectiveSrc}
       poster={poster}
-      autoPlay={false}
+      autoPlay={Boolean(autoPlayAfterFailover)}
       originalLanguage={originalLanguage}
       enableQualityMenu={true}
       externalQualityOptions={externalQualityOptions}
