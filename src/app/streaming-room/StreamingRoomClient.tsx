@@ -123,7 +123,7 @@ function StreamingRoomContent() {
   const [bilingualData, setBilingualData] = useState<RoomBilingualData | null>(null);
   const isBilingualRoom = roomAudio === 'bilingual';
   const preparedStreamSource = useMemo(() => {
-    if (isBilingualRoom || /\/api\/bilingual\/(?:hls-proxy|session\/)/i.test(streamUrl)) {
+    if (isBilingualRoom || /(?:\/api\/bilingual\/(?:hls-proxy|session\/)|\/hls-proxy(?:\?|$))/i.test(streamUrl)) {
       return {
         src: streamUrl,
         watchUrl: streamUrl,

@@ -1449,7 +1449,7 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
       };
       const loadPlaybackSource = (playbackSrc: string) => {
         if (cancelled) return;
-        const isProxiedPlayback = /\/hls-proxy\b/i.test(playbackSrc);
+        const isProxiedPlayback = /(?:\/hls-proxy\b|\/api\/bilingual\/session\/)/i.test(playbackSrc);
         const preferNativeHls = shouldPreferNativeHls({
           navigator: typeof navigator !== 'undefined' ? navigator : undefined,
           canPlayAppleHls: video.canPlayType("application/vnd.apple.mpegurl"),
@@ -1462,6 +1462,14 @@ const EnhancedMoviePlayer = forwardRef<HTMLVideoElement, EnhancedMoviePlayerProp
           const targetLang = origLangRef.current;
           hls = new Hls({
             ...HLS_CONFIG,
+            ...(isProxiedPlayback
+              ? {
+                  maxBufferLength: 30,
+                  maxMaxBufferLength: 45,
+                  maxBufferSize: 35 * 1000 * 1000,
+                  backBufferLength: 20,
+                }
+              : {}),
             ...(initialHlsStartPos > 0 ? { startPosition: initialHlsStartPos } : {}),
             ...(targetLang ? { audioPreference: { lang: targetLang } } : {}),
             ...(hasExtSubs

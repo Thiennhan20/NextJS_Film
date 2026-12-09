@@ -245,7 +245,7 @@ export function useBilingualDetailSelection(opts: {
     tmdbId: opts.tmdbId,
     season: opts.season,
     episode: 1,
-    enabled: true,
+    enabled: false,
   });
 
   const [selectedServer, setSelectedServer] = useState<BilingualServerKey>('bilingual-1');
