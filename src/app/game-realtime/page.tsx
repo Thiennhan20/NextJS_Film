@@ -188,7 +188,7 @@ export default function GameRealtimePage() {
   }, []);
 
   const isDevelopment = typeof window !== 'undefined' && window.location.hostname === 'localhost';
-  const gameBaseUrl = isDevelopment ? 'http://localhost:3002' : 'https://p01--game-app--znbny2j8c2gp.code.run';
+  const gameBaseUrl = isDevelopment ? 'http://localhost:3002' : 'https://game-realtime.onrender.com';
 
   const isReadyToLoadGame = mounted && (isAuthChecked || Boolean(user) || authWaitTimeout);
 
