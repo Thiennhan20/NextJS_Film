@@ -122,10 +122,10 @@ async function getInitialTVShows(): Promise<TVShow[]> {
     }
   }
 
-  // 3. Fallback to Render backend TMDB proxy
+  // 3. Fallback to VPS backend TMDB proxy
   try {
     const res = await fetch(
-      'https://server-nextjs-film.onrender.com/api/tmdb?endpoint=/discover/tv&page=1&sort_by=popularity.desc',
+      'https://api.entn.win/api/tmdb?endpoint=/discover/tv&page=1&sort_by=popularity.desc',
       {
         next: { revalidate: 3600 },
         signal: AbortSignal.timeout(8000),

@@ -5,7 +5,7 @@ const TMDB_BASE_URL = 'https://api.themoviedb.org/3';
 const TMDB_API_KEY = process.env.TMDB_API_KEY;
 
 const BACKEND_BASE_URL = process.env.API_URL || (process.env.NODE_ENV === 'production'
-  ? 'https://server-nextjs-film.onrender.com/api/tmdb'
+  ? 'https://api.entn.win/api/tmdb'
   : 'http://localhost:3001/api/tmdb');
 
 interface BatchItem {

@@ -217,7 +217,7 @@ export const useChatSocket = ({ username, onUserCountChange }: UseChatSocketProp
     const socketUrl = process.env.NEXT_PUBLIC_SOCKET_URL || (process.env.NODE_ENV === 'development'
       ? 'http://localhost:3001'
       // : 'https://server-nextjs-firm.onrender.com/' // Old US Oregon
-      : 'https://server-nextjs-film.onrender.com/'); // New Singapore
+      : 'https://api.entn.win/');
 
     socketRef.current = io(socketUrl, {
       transports: ['websocket'],

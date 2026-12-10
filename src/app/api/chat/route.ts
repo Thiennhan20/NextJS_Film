@@ -7,7 +7,7 @@ export const maxDuration = 60;
 // Helper chuẩn hóa URL Backend: Trên production (Vercel) luôn kết nối trực tiếp đến Render backend
 function getBackendApiUrl(): string {
   if (process.env.NODE_ENV === 'production' || !!process.env.VERCEL) {
-    return 'https://server-nextjs-film.onrender.com/api';
+    return 'https://api.entn.win/api';
   }
   let envUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api';
   envUrl = envUrl.trim().replace(/\/+$/, '');

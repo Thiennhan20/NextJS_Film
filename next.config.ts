@@ -238,7 +238,7 @@ const nextConfig: NextConfig = {
       {
         source: '/api/:path*',
         // destination: 'https://server-nextjs-firm.onrender.com/api/:path*', // Old US Oregon
-        destination: 'https://server-nextjs-film.onrender.com/api/:path*', // New Singapore
+        destination: 'https://api.entn.win/api/:path*',
       },
     ];
   },

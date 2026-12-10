@@ -755,7 +755,7 @@ export default function FloatingChatbox() {
   const getChatEndpoint = (isStream: boolean): { direct: string; fallback: string } => {
     const isLocal = typeof window !== 'undefined' && 
       (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
-    const backendBase = isLocal ? 'http://localhost:3001/api' : 'https://server-nextjs-film.onrender.com/api';
+    const backendBase = isLocal ? 'http://localhost:3001/api' : 'https://api.entn.win/api';
     return {
       direct: isStream ? `${backendBase}/chatai/stream` : `${backendBase}/chat`,
       fallback: isStream ? '/api/chat/stream' : '/api/chat'

@@ -177,7 +177,7 @@ export function useWatchPartySocket({
       : (
           process.env.NEXT_PUBLIC_WS_URL ||
           process.env.NEXT_PUBLIC_SOCKET_URL ||
-          'https://server-nextjs-film.onrender.com'
+          'https://api.entn.win'
         );
 
     const wsUrl = `${wsOrigin.replace(/\/+$/, '')}/watch-party`;

@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getRedisClient, buildCacheKey, getTTLForEndpoint } from '@/lib/redis';
 
 const BACKEND_BASE_URL = process.env.API_URL || (process.env.NODE_ENV === 'production'
-  ? 'https://server-nextjs-film.onrender.com/api/tmdb'
+  ? 'https://api.entn.win/api/tmdb'
   : 'http://localhost:3001/api/tmdb');
 
 const TMDB_BASE_URL = 'https://api.themoviedb.org/3';
