@@ -2,9 +2,6 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getCachedImage, cacheImage } from '@/lib/supabaseImageCache';
 import { getCachedImageFromTelegram, cacheImageToTelegram, telegramImageCacheDB } from '@/lib/telegramImageCache';
 
-// Run on Edge for faster cold starts and lower CPU usage
-export const runtime = 'edge';
-
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
   const url = searchParams.get('url');

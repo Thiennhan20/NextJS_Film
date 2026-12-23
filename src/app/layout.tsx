@@ -9,7 +9,6 @@ import AuthChecker from '../components/AuthChecker';
 import { SplashWrapper } from '@/components/splash';
 import { HeaderProvider } from '@/contexts/HeaderContext';
 import ContentWrapper from '@/components/ContentWrapper';
-import { SpeedInsights } from '@vercel/speed-insights/next';
 import WatchlistSyncer from "@/components/WatchlistSyncer";
 import FloatingChatboxWrapper from "@/components/FloatingChatboxWrapper";
 import ProgressCleanup from '@/components/ProgressCleanup';
@@ -111,7 +110,6 @@ export default async function RootLayout({
             <FloatingChatboxWrapper />
             <CustomToaster />
             <VersionChecker />
-            <SpeedInsights />
           </HeaderProvider>
         </NextIntlClientProvider>
       </body>

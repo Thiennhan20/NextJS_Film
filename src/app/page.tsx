@@ -49,7 +49,11 @@ async function isTmdbBlocked(): Promise<boolean> {
   });
 }
 
-const BACKEND_TMDB_URL = 'https://api.entn.win/api/tmdb';
+const BACKEND_TMDB_URL =
+  process.env.API_URL ||
+  (process.env.INTERNAL_API_URL
+    ? `${process.env.INTERNAL_API_URL.trim().replace(/\/+$/, '')}/tmdb`
+    : 'https://api.entn.win/api/tmdb');
 
 async function fetchTMDB<T>(endpoint: string): Promise<T | null> {
   const blocked = await isTmdbBlocked();

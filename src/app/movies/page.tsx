@@ -15,6 +15,12 @@ async function isTmdbBlocked(): Promise<boolean> {
   });
 }
 
+const BACKEND_TMDB_URL =
+  process.env.API_URL ||
+  (process.env.INTERNAL_API_URL
+    ? `${process.env.INTERNAL_API_URL.trim().replace(/\/+$/, '')}/tmdb`
+    : 'https://api.entn.win/api/tmdb');
+
 // ISR: Cache trang danh sách phim lẻ 5 phút trên Vercel CDN
 export const revalidate = 300;
 
@@ -119,7 +125,7 @@ async function getInitialMovies(): Promise<Movie[]> {
   // 3. Fallback to VPS backend TMDB proxy
   try {
     const res = await fetch(
-      'https://api.entn.win/api/tmdb?endpoint=/discover/movie&page=1&sort_by=popularity.desc',
+      `${BACKEND_TMDB_URL}?endpoint=/discover/movie&page=1&sort_by=popularity.desc`,
       {
         next: { revalidate: 3600 },
         signal: AbortSignal.timeout(8000),

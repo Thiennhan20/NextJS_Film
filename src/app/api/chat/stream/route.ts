@@ -6,6 +6,11 @@ export const maxDuration = 60
 
 // Helper chuẩn hóa URL Backend: Trên production (Vercel) luôn kết nối trực tiếp đến Render backend
 function getBackendApiUrl(): string {
+  if (process.env.INTERNAL_API_URL) {
+    let internalUrl = process.env.INTERNAL_API_URL.trim().replace(/\/+$/, '');
+    if (!internalUrl.endsWith('/api')) internalUrl += '/api';
+    return internalUrl;
+  }
   if (process.env.NODE_ENV === 'production' || !!process.env.VERCEL) {
     return 'https://api.entn.win/api';
   }
